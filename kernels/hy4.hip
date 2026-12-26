@@ -2868,9 +2868,10 @@ extern "C" bool hy4_dfly_lc_scale_conf_gate(float* lc_low, uint32_t rank, const 
                                             bool conf_with_lc, uint32_t lanes, float* out_conf, uint32_t step,
                                             float conf_min, float cum_min, float* cum, uint32_t* live_step,
                                             void* stream) {
+  static_assert(HY4_RUNS_MAX <= 32u, "live_step bitmask fits uint32_t");
   if (!lc_low || !rank || !lanes || lanes > HY4_RUNS_MAX) return false;
   if (conf_w && (!z || !dim || z_stride < dim || !out_conf || !std::isfinite(conf_b))) return false;
-  if (live_step && (!conf_w || !cum)) return false;
+  if (live_step && (!conf_w || !cum || step == UINT32_MAX)) return false;
   if (!slot_scale && !conf_w) return true;
   dfly_lc_scale_conf_kernel<<<lanes, kThreads, 0, st(stream)>>>(lc_low, rank, slot_scale, z, z_stride, dim, conf_w,
                                                                 conf_b, conf_with_lc, out_conf, step, conf_min, cum_min,

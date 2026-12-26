@@ -9,7 +9,7 @@ static const int HY4_DFLY_TARGETS[HY4_DFLY_LAYERS] = {25, 29, 33, 37, 41};
 
 typedef struct Hy4DflyLayer
 {
-  const void *q_a, *q_b, *kv_a, *gate, *o, *ffn_gate, *ffn_up, *ffn_down; /* BF16 or Q8_0 on the GPU */
+  const void *q_a, *q_b, *kv_a, *gate, *o, *ffn_gate, *ffn_up, *ffn_down; /* Q4_0 (DFly2.1 q8), Q8_0 (DFly2 q8), or BF16 */
   void *k_b, *v_b;                                                       /* Q8_0, built from kv_b */
   float *in_norm, *q_a_norm, *kv_a_norm, *post_proj_norm, *ffn_norm, *sinks; /* F32 on the GPU */
 } Hy4DflyLayer;
@@ -18,7 +18,7 @@ struct Hy4Dfly
 {
   GpuBufs bufs; /* every GPU and mapped buffer owned by the drafter */
   Gguf *st;
-  bool q8;                 /* matrices Q8_0 (ggml's rounding of the file's BF16), else BF16 */
+  bool q8;                 /* quantized drafter (DFly2.1: Q4_0 layers/corr + Q8_0 eh/kv_b; DFly2: Q8_0), else BF16 */
   bool lc;                 /* DFly2.1 low-rank logit_correction (vs DFly2 hidden_correction) */
   bool sample_from_anchor; /* true for DFly2.1: block has R = most rows, draft k sampled from slot k (0..most-1) */
   bool fuse012;            /* true when mtp_fusion has gate1/gate2: fuse anchor into slots 0, 1, 2 */
@@ -27,7 +27,7 @@ struct Hy4Dfly
   uint32_t max_drafts;     /* maximum drafts per pass (5 for DFly2, 7 for DFly2.1) */
   uint32_t max_rows;       /* maximum block rows per lane (6 for DFly2, 7 for DFly2.1) */
   uint32_t lc_rank;        /* logit_correction bottleneck rank (128 for DFly2.1, 0 for DFly2) */
-  uint32_t wtype;          /* 5 layers' matrix type: QTYPE_Q8_0 or QTYPE_BF16 */
+  uint32_t wtype;          /* 5 layers' matrix type: QTYPE_Q4_0 (DFly2.1 q8), QTYPE_Q8_0 (DFly2 q8), or QTYPE_BF16 */
   uint32_t corr_type;      /* correction matrix type: QTYPE_Q4_0 (DFly2.1 q8), QTYPE_Q8_0 (DFly2 q8), or QTYPE_BF16 */
   uint32_t ehtype;         /* fusion matrix type: QTYPE_Q8_0 / QTYPE_BF16 (fuse012) or QTYPE_Q8_0 / QTYPE_F32 (slot0) */
   void *head4;             /* q8: the drafts' head as Q4_0 (NULL: f->head8 or target's output) */

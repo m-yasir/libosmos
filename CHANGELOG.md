@@ -7,14 +7,14 @@ Accelerates **AMD Strix Halo (`gfx1151`)** lossless `Hy4.1-flash-INT4` multi-str
 ### DFly2.1 Drafter Acceleration (`src/hy4/{hy4_draft_impl.h,hip_hy4_draft_make.c,hip_hy4_draft.c}`, `src/mem/hip_upload.c`, `kernels/{attn_core_mla.h,attn_core.hip,hy4.hip,mm.hip,mv.h,mv.hip,q4x_dflash.hip}`)
 
 - **`Q4_0` 5-layer DFly2.1 + `logit_correction` (`-406 MB` VRAM, higher acceptance):**
-  - Quantized DFly2.1's 5 decoder layers (`-371 MB`) and `logit_correction` (`corr_*`, `corr_down`, `lc_out`, `-35 MB`) to `Q4_0` via `gpu_q4_up` while keeping `eh_proj` and absorbed `k_b`/`v_b` in `Q8_0`, halving drafter weight traffic while maintaining/improving acceptance across all stream counts (`S=1`: `70.3% → 73.0%`, `S=2`: `80.3% → 84.8%`, `S=4`: `69.4% → 70.4%`, `S=8`: `68.5% → 70.7%`).
+  - Quantized DFly2.1's 5 decoder layers (`-371 MB`) and `logit_correction` (`corr_*`, `corr_down`, `lc_out`, `-35 MB`) to `Q4_0` (via chunked `gpu_head_quant_up` and `gpu_q4_up`) while keeping `eh_proj` and absorbed `k_b`/`v_b` in `Q8_0`, halving drafter weight traffic while maintaining/improving acceptance across all stream counts (`S=1`: `70.3% → 73.0%`, `S=2`: `80.3% → 84.8%`, `S=4`: `69.4% → 70.4%`, `S=8`: `68.5% → 70.7%`).
   - Added `Q4_0` support to fused Markov logit-correction argmax (`q4x_df_markov_*`) and removed `lg` LDS staging + 24 tile barriers/step when `MAX_T == 1`.
   - Added HIP `BN=64` `gemm_kernel<Q4_0, S, 2, 1, 2, 4, true>` (`PipeB=true`, `0` spills, 0-ULP exact) for multi-stream `N=33..64` (`rows >= 3072`), eliminating `launch_gemm`'s `BN=256` dead column waves at `S=8` (`-0.87 ms` / `-7.7%` on DFly2.1 5 layers).
 - **`W_z` / `W_e` split `logit_correction` & zero-sync GPU early-stop:**
   - Split `corr_gu` (`[z; e]`) into `W_z` (precomputed once across all `lanes * R` rows via `mm_run2` into scratch `d->ga`/`d->up`) and `W_e` (in-loop via new fused `mv_gate_up_add_swiglu`), cutting per-step `corr_gu` traffic by ~70% (`corrections`: `-50%` at `S=4`, `-56%` at `S=8`).
   - Added zero-sync GPU confidence gating (`hy4_dfly_lc_scale_conf_gate`, exact `draft_accept` predicate writing per-step bitmasks `live_step[step+1]`) wired into `mv_gate_up_add_swiglu` and `q4x_df_markov_pick_finite_masked`, skipping dead draft steps and dead lanes on GPU without host syncs (`+2.1–2.2%` drafted tok/s across `S=1/2/4/8`).
 - **Batched WMMA MLA & parallel `dfly_sel_runs`:**
-  - Added `mla_mm_many_kernel` (`attn_hy4::run_read_many`) and enabled `.read = d->q8` on DFly2.1 attention, eliminating up to `2.35 GB` of `part_o` split-K traffic per draft pass at `S=8` while keeping `S=1` faster too.
+  - Added `mla_mm_many_kernel` (`attn_hy4::run_read_many`, with zero-spill `mla_mm_cuda_g4_many_kernel` / `mla_mm_cuda_g2_many_kernel` on CUDA) and enabled `.read = d->q8` on DFly2/DFly2.1 attention, eliminating up to `2.35 GB` of `part_o` split-K traffic per draft pass at `S=8` while keeping `S=1` faster too.
   - Parallelized `dfly_sel_runs_kernel` across 128 threads/row (`dim3(rows, lanes)`).
 
 ### Multi-Stream Verify & Decode Kernel Pass (`kernels/{quant.h,mv.h,mv.hip,hy4.hip,q8_codes.h,q8.h,q8.hip,q8_m5.hip,m5_experts.hip,attn_core_mla.h,ops.hip}`)
@@ -24,7 +24,7 @@ Accelerates **AMD Strix Halo (`gfx1151`)** lossless `Hy4.1-flash-INT4` multi-str
 - **Conflict-free wave-coalesced Q8 MLA loader (`kernels/attn_core_mla.h`):**
   - Added `WaveQ8` templated loader with bank-conflict-free rotated LDS stores to `mla_split_many_kernel` (`-16` to `-31` VGPRs, `0` spills), cutting target `mla attn` by **`-19%` at `S=4`** (`23.3 → 18.87 ms`) and **`-13%` at `S=8`** (`30.5 → 26.40 ms`) at exact 0-ULP parity.
 - **Multi-stream `Q4_128` MoE, `mv`, `hy4` & `ops` tuning (`kernels/{q8_codes.h,q8.h,q8.hip,mv.hip,hy4.hip,ops.hip}`):**
-  - Added 1-ahead raw load pipelining (`RawQ4_128`), HIP `Q4_128`-scoped 8-wave `MAX_NT == 8` fused MoE (`kMultiFusedWaves<8, kQ4_128> = 8`, `w4 = 16`, `P = 2` for `NT = 6/8`, and exact `cm == 3`/`cm <= 6` buckets), plus matching `q8::kMultiFusedWaves<8, TE>` launch sizing in `m5_experts.hip`.
+  - Added 1-ahead raw load pipelining (`RawQ4_128`), HIP `Q4_128`-scoped 8-wave `MAX_NT == 8` fused MoE (`kMultiFusedWaves<8, kQ4_128> = 8`, `w4 = 16`, `P = 2` for `NT = 6/8`, and exact `cm == 3`/`cm <= 6` buckets), matching `q8::kMultiFusedWaves<8, TE>` launch sizing in `m5_experts.hip`, and CUDA `always_inline` on `q8.h` device lambdas (`dot_c`, `dot_gu`, `run_pass`, eliminating 235 spilling `gate_up_*` kernels and restoring Blackwell `Hy4.1` DFly2.1 `S=4`/`S=8` throughput).
   - Tuned HIP wide tiles for `FP8_128` (`NT=5..8` threshold `1024`), `F32` (up to `NW=32`), `BF16` (`{3,20}/{3,24}`), MLA `k_b`/`v_b` (`{3,28}/{3,32}` and `R=4` for `NT=5..8`), `hy4_rms_hc_post_dot_r` (`kFusedMaxTok = 2`), and hoisted `gather_sum4_kernel<false, 16u>` loads (`bs = 128`).
 
 ### Verification
@@ -32,6 +32,7 @@ Accelerates **AMD Strix Halo (`gfx1151`)** lossless `Hy4.1-flash-INT4` multi-str
 - **Hy4.1-Flash 0-ULP & Prefill (AMD Strix Halo `gfx1151`):** `S=1/2/4/8` plain & drafted all 0-ULP `MATCH` vs `v0.38.2` (`plain == drafted`, `S=1 == S=2`, `S=4 == S=8`); prefill 0-ULP `MATCH` with slight gains (`warm_4k` `858.2 → 860.9 tok/s`, `warm_16k` `821.5 → 824.5 tok/s`); `TOTAL_SPILLS = 118` (0 B spills in all Hy4.1-flash, DFly2.1, and M5 kernels).
 - **GPU Kernel Unit Tests & Cross-Pack 0-ULP:** 16/16 runnable targeted GPU unit tests pass (`test_quant_gpu` 42.8M values, `test_mv_gpu`, `test_mv_f32_wide_gpu`, `test_mm_gpu`, `test_q8_*` 712 steps, `test_attn_core_mla_gpu` 44/44, `test_attn_core_gpu` 178/178, `test_hy4_*`, `test_q4x_dflash_ops_gpu`, `test_m5_fuse_gpu`); full multi-stream 0-ULP parity verified on `qwen4-35b-a3b-fp8` (`S=1/4/8/16`), `muse-glimmer-1.5` (`S=1/4/8/16`), and `nemochonk-nano` (`S=1/2/4/8`).
 - **Host, API & Sanitizers:** `make tests`, `tests/api/test_api.py`, `make asan` (ASan/LSan/UBSan), and `make tsan` all pass with zero warnings, leaks, or data races.
+- **CUDA / Blackwell (`2× RTX 5090`, `sm_120`):** 44/44 1-GPU `make cuda-tests` + 2-GPU `test_mgpu_pipe_gpu` pass; `STACK:0` across all `mla_mm_*` and `MAX_NT=8/16` fused MoE kernels; live 0-ULP bit-exact parity + 0 leaks verified on `Hy4.1-flash-INT4` DFly2.1 (`S=1` `56.3`, `S=4` `141.5`, `S=8` `222.7 agg tok/s`), `Hy4.1` Plain (`S=8` `252.7 agg tok/s`), and `NemoChonk-Nano-95B` (`IQ1_M` `kv-q4` draft & `MXFP4` BF16 plain).
 
 ## [0.38.2]: Anthropic `/v1/messages` API, Native Hard Thinking Budgets & `--allow-host` / `x-api-key`
 

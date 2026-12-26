@@ -65,6 +65,12 @@ template <quant::Type T, int NT>
 constexpr int kGateUpWaves =
     NT <= 2 ? kFullWaves : (NT <= 8 ? (kQuarters<T> && NT >= 4 ? 8 : 12) : (kQuarters<T> ? 6 : 8));
 
+#if defined(__CUDACC__)
+#define OSMOS_Q8_LAMBDA_INLINE __attribute__((always_inline))
+#else
+#define OSMOS_Q8_LAMBDA_INLINE
+#endif
+
 // Shared single-matrix int8 matvec body over L lanes/row (used by group_tok_kernel, multi_16, multi_32)
 template <quant::Type T, int NT, int L, int P_OVERRIDE = 0, bool USE_SH_XR = false>
 __device__ inline __attribute__((always_inline)) void group_tok_body(
@@ -78,7 +84,7 @@ __device__ inline __attribute__((always_inline)) void group_tok_body(
   float acc[NT];
 #pragma unroll
   for (int t = 0; t < NT; t++) acc[t] = 0.0f;
-  auto dot_c = [&](const Codes& c, uint32_t s) {
+  auto dot_c = [&](const Codes& c, uint32_t s) OSMOS_Q8_LAMBDA_INLINE {
 #pragma unroll
     for (int t0 = 0; t0 < NT; t0 += P) {
       int4 a[P], b[P];
@@ -140,7 +146,7 @@ __device__ inline __attribute__((always_inline)) void gate_up_dot(
   if constexpr (!USE_SH_XR) in_rows<NT>(xin, r0, (uint32_t) cm, xr);
 #pragma unroll
   for (int t = 0; t < NT; t++) ag[t] = au[t] = 0.0f;
-  auto dot_gu = [&](const Codes& cg, const Codes& cu, uint32_t s) {
+  auto dot_gu = [&](const Codes& cg, const Codes& cu, uint32_t s) OSMOS_Q8_LAMBDA_INLINE {
 #pragma unroll
     for (int t0 = 0; t0 < NT; t0 += P) {
       int4 a[P], b[P];
@@ -491,7 +497,7 @@ __device__ inline __attribute__((always_inline)) void gate_up_fused_body_16(
   constexpr int kPasses = 16 / WAVES;
   const int lane = threadIdx.x & 31, ll = lane & 15, wave = threadIdx.x >> 5;
   const uint64_t rbytes = row_bytes<T>(cols);
-  auto run_pass = [&](int p) {
+  auto run_pass = [&](int p) OSMOS_Q8_LAMBDA_INLINE {
     const uint32_t local_row = (uint32_t) ((p * WAVES + wave) * 2) + (uint32_t) (lane >> 4);
     const uint32_t row = row0 + local_row;
     const uint64_t off = (uint64_t) (row < rows ? row : 0u) * rbytes;

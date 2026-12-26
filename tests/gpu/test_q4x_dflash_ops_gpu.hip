@@ -665,14 +665,23 @@ static void ring_runs() {
 }
 
 static void markov_pick() {
-  for (uint32_t type : {(uint32_t) QTYPE_Q8_0, (uint32_t) QTYPE_BF16}) {
+  for (uint32_t type : {(uint32_t) QTYPE_Q4_0, (uint32_t) QTYPE_Q8_0, (uint32_t) QTYPE_BF16}) {
     for (uint32_t cols : {64u, 128u, 192u, 256u}) {
       const uint32_t rows = cols >= 128 ? 16384u : 7u;  // both large (>160 blocks) and tiny (<160 blocks)
       const uint32_t stride = rows * 3 + 17;            // strided logits like B * V
       const QTypeInfo* qi = qtype_info(type);
       const uint64_t rb = (uint64_t) (cols / qi->values) * qi->bytes;
       std::vector<uint8_t> hw((size_t) rows * rb);
-      if (type == QTYPE_Q8_0) {
+      if (type == QTYPE_Q4_0) {
+        const uint16_t d16 = 0x3400u;  // 0.25h
+        for (uint32_t r = 0; r < rows; r++)
+          for (uint32_t b = 0; b < cols / 32u; b++) {
+            uint8_t* dst = &hw[(size_t) r * rb + (size_t) b * 18u];
+            std::memcpy(dst, &d16, 2);
+            for (int j = 0; j < 16; j++)
+              dst[2 + j] = (uint8_t) (((r * 7u + b * 3u + j) & 15u) | (((r * 11u + b * 5u + j) & 15u) << 4));
+          }
+      } else if (type == QTYPE_Q8_0) {
         std::vector<float> tmp;
         for (uint32_t r = 0; r < rows; r++) q8_row(&hw[(size_t) r * rb], cols, tmp);
       } else {
@@ -727,6 +736,15 @@ static void markov_pick() {
           CHECK(q4x_df_markov_pick_finite(type, dw, dx, dl_got, stride, rows, cols, nt, dout_got, scr_got, nullptr));
           const std::vector<int32_t> got_inf = host_of(dout_got, nt);
           CHECK(got_inf[0] == -1 && got_inf[1] == 19 && got_inf[2] == -1 && got_inf[3] == -1);
+          // Also verify live_mask skips masked-off lanes (writes 0) while preserving live lanes bit-for-bit
+          uint32_t* dmask = nullptr;
+          const uint32_t msk = 0x2u;  // only lane 1 live
+          CHECK(hipMalloc(&dmask, 4) == hipSuccess && hipMemcpy(dmask, &msk, 4, hipMemcpyHostToDevice) == hipSuccess);
+          CHECK(q4x_df_markov_pick_finite_masked(type, dw, dx, dl_got, stride, rows, cols, nt, dout_got, scr_got, dmask,
+                                                 nullptr));
+          const std::vector<int32_t> got_msk = host_of(dout_got, nt);
+          CHECK(got_msk[0] == 0 && got_msk[1] == 19 && got_msk[2] == 0 && got_msk[3] == 0);
+          hipFree(dmask);
         }
         hipFree(dx), hipFree(dl_ref), hipFree(dl_got), hipFree(dmlog), hipFree(dout_ref), hipFree(dout_got),
             hipFree(scr_ref), hipFree(scr_got);

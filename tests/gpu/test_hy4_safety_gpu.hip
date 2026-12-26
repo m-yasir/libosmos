@@ -14,6 +14,7 @@ extern "C" {
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/route.h"
@@ -1596,22 +1597,35 @@ static void test_mla_mm_and_stage_remap() {
       st.keys.k = st.keys.v = dcache_pg, st.keys.block_table = dpages;
       st.out = dout_pg, st.read = true;
       CHECK(attn_core_run(core_pg, &st, nullptr));
+
+      // Also verify batched multi-seq attn_core_run_many (read=true) matches single-seq 0-ULP bit-for-bit
+      float *dout_many = nullptr;
+      HIP_OK(hipMalloc(&dout_many, NT * H * LAT * sizeof(float)));
+      AttnStep sm[2] = {st, st};
+      const uint32_t n0 = NT / 2;
+      sm[0].n_tok = n0, sm[0].out = dout_many;
+      sm[1].q = dqa + (size_t)n0 * H * ROW, sm[1].pos = dpq + n0, sm[1].n_tok = NT - n0;
+      sm[1].out = dout_many + (size_t)n0 * H * LAT;
+      CHECK(attn_core_run_many(core_pg, sm, 2, nullptr));
       HIP_OK(hipDeviceSynchronize());
 
-      std::vector<float> ref(NT * H * LAT), mm(NT * H * LAT), pg(NT * H * LAT);
+      std::vector<float> ref(NT * H * LAT), mm(NT * H * LAT), pg(NT * H * LAT), many(NT * H * LAT);
       HIP_OK(hipMemcpy(ref.data(), dout_ref, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
       HIP_OK(hipMemcpy(mm.data(), dout_mm, mm.size() * sizeof(float), hipMemcpyDeviceToHost));
       HIP_OK(hipMemcpy(pg.data(), dout_pg, pg.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(many.data(), dout_many, many.size() * sizeof(float), hipMemcpyDeviceToHost));
       float max_diff = 0.0f;
       for (size_t i = 0; i < ref.size(); i++) {
         CHECK(std::isfinite(mm[i]));
         CHECK(memcmp(&mm[i], &pg[i], sizeof(float)) == 0);
+        CHECK(memcmp(&pg[i], &many[i], sizeof(float)) == 0);
         const float df = fabsf(mm[i] - ref[i]);
         if (df > max_diff) max_diff = df;
       }
       CHECK(max_diff < 5e-3f);
       attn_core_destroy(core_pg);
       attn_core_destroy(core);
+      HIP_OK(hipFree(dout_many));
       HIP_OK(hipFree(dscr)); HIP_OK(hipFree(dkva)); HIP_OK(hipFree(dnw)); HIP_OK(hipFree(dfr));
       HIP_OK(hipFree(dqa)); HIP_OK(hipFree(dsink)); HIP_OK(hipFree(dout_ref)); HIP_OK(hipFree(dout_mm));
       HIP_OK(hipFree(dout_pg)); HIP_OK(hipFree(dcache)); HIP_OK(hipFree(dcache_pg));
@@ -1679,6 +1693,174 @@ static void test_bf16_hy4_shapes() {
   printf("  Hy4 BF16 prefill shapes (1024, 1536: 1/16/65/256 tok 0-ULP + F32 parity) ok\n");
 }
 
+// 18. v0.38.3 new public GPU ops: hy4_dfly_lc_scale_conf_gate, mv_gate_up_add_swiglu (Q4_0 + live_mask), ops_gather_sum m==16
+static void test_v0383_new_ops() {
+  // 18a. hy4_dfly_lc_scale_conf_gate: exact draft_accept bitmask + dead-lane skip + UINT32_MAX guard
+  {
+    constexpr uint32_t LANES = 4, RANK = 128, DIM = 256;
+    std::vector<float> hlow(LANES * RANK), hz(LANES * DIM), hcw(DIM + RANK);
+    for (size_t i = 0; i < hlow.size(); i++) hlow[i] = 0.25f * detf((uint32_t)i + 7u);
+    for (size_t i = 0; i < hz.size(); i++) hz[i] = 0.25f * detf((uint32_t)i + 31u);
+    for (size_t i = 0; i < hcw.size(); i++) hcw[i] = 0.1f * detf((uint32_t)i + 53u);
+    // Drive lanes 0,2 high confidence (keep) and lanes 1,3 low confidence (drop)
+    for (uint32_t i = 0; i < DIM; i++) {
+      hcw[i] = 0.05f;
+      hz[0 * DIM + i] = 0.5f;
+      hz[1 * DIM + i] = -0.5f;
+      hz[2 * DIM + i] = 0.6f;
+      hz[3 * DIM + i] = -0.6f;
+    }
+    const float sc = 0.75f;
+    float *dlow_ref, *dlow_got, *dsc, *dz, *dcw, *dconf_ref, *dconf_got, *dcum;
+    uint32_t *dlive;
+    HIP_OK(hipMalloc(&dlow_ref, hlow.size() * 4));
+    HIP_OK(hipMalloc(&dlow_got, hlow.size() * 4));
+    HIP_OK(hipMalloc(&dsc, 4));
+    HIP_OK(hipMalloc(&dz, hz.size() * 4));
+    HIP_OK(hipMalloc(&dcw, hcw.size() * 4));
+    HIP_OK(hipMalloc(&dconf_ref, LANES * 4));
+    HIP_OK(hipMalloc(&dconf_got, LANES * 4));
+    HIP_OK(hipMalloc(&dcum, LANES * 4));
+    HIP_OK(hipMalloc(&dlive, 4 * sizeof(uint32_t)));
+    HIP_OK(hipMemcpy(dlow_ref, hlow.data(), hlow.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dlow_got, hlow.data(), hlow.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dsc, &sc, 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dz, hz.data(), hz.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dcw, hcw.data(), hcw.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemset(dcum, 0, LANES * 4));
+    HIP_OK(hipMemset(dlive, 0, 4 * sizeof(uint32_t)));
+    // Fail-closed guards
+    CHECK(!hy4_dfly_lc_scale_conf_gate(dlow_got, RANK, dsc, dz, DIM, DIM, dcw, 0.0f, true, LANES, dconf_got,
+                                       UINT32_MAX, 0.5f, 0.45f, dcum, dlive, nullptr));
+    CHECK(!hy4_dfly_lc_scale_conf_gate(dlow_got, RANK, dsc, dz, DIM, DIM, dcw, 0.0f, true, LANES, dconf_got,
+                                       0u, 0.5f, 0.45f, nullptr, dlive, nullptr));
+    // Step 0 parity vs hy4_dfly_lc_scale_conf + host draft_accept
+    CHECK(hy4_dfly_lc_scale_conf(dlow_ref, RANK, dsc, dz, DIM, DIM, dcw, 0.0f, true, LANES, dconf_ref, nullptr));
+    CHECK(hy4_dfly_lc_scale_conf_gate(dlow_got, RANK, dsc, dz, DIM, DIM, dcw, 0.0f, true, LANES, dconf_got,
+                                      0u, 0.5f, 0.45f, dcum, dlive, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<float> cr(LANES), cg(LANES), lr(LANES * RANK), lg(LANES * RANK);
+    uint32_t hlive[4] = {};
+    HIP_OK(hipMemcpy(cr.data(), dconf_ref, LANES * 4, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(cg.data(), dconf_got, LANES * 4, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(lr.data(), dlow_ref, lr.size() * 4, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(lg.data(), dlow_got, lg.size() * 4, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(hlive, dlive, sizeof hlive, hipMemcpyDeviceToHost));
+    CHECK(memcmp(cr.data(), cg.data(), LANES * 4) == 0 && memcmp(lr.data(), lg.data(), lr.size() * 4) == 0);
+    uint32_t want_mask = 0;
+    for (uint32_t l = 0; l < LANES; l++) {
+      float c = 1.0f;
+      if (draft_accept(cr[l], 0.5f, 0.45f, &c)) want_mask |= (1u << l);
+    }
+    CHECK(want_mask == 0x5u && hlive[1] == want_mask);
+    // Step 1: dead lanes (1, 3) are skipped untouched
+    std::vector<float> sentinel(LANES, -99.0f);
+    HIP_OK(hipMemcpy(dconf_got, sentinel.data(), LANES * 4, hipMemcpyHostToDevice));
+    CHECK(hy4_dfly_lc_scale_conf_gate(dlow_got, RANK, nullptr, dz, DIM, DIM, dcw, 0.0f, false, LANES, dconf_got,
+                                      1u, 0.5f, 0.45f, dcum, dlive, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    HIP_OK(hipMemcpy(cg.data(), dconf_got, LANES * 4, hipMemcpyDeviceToHost));
+    CHECK(cg[1] == -99.0f && cg[3] == -99.0f && cg[0] > 0.5f && cg[2] > 0.5f);
+    HIP_OK(hipFree(dlow_ref)); HIP_OK(hipFree(dlow_got)); HIP_OK(hipFree(dsc)); HIP_OK(hipFree(dz));
+    HIP_OK(hipFree(dcw)); HIP_OK(hipFree(dconf_ref)); HIP_OK(hipFree(dconf_got)); HIP_OK(hipFree(dcum));
+    HIP_OK(hipFree(dlive));
+  }
+
+  // 18b. mv_gate_up_add_swiglu (QTYPE_Q4_0) 0-ULP parity vs mv_strided + add + swiglu & live_mask
+  {
+    constexpr uint32_t ROWS = 256, COLS = 256, NT = 4;
+    const QTypeInfo *qi = qtype_info(QTYPE_Q4_0);
+    const size_t rb = (size_t)(COLS / qi->values) * qi->bytes;
+    std::vector<uint8_t> hwg(ROWS * rb), hwu(ROWS * rb);
+    for (uint32_t r = 0; r < ROWS; r++) {
+      for (uint32_t b = 0; b < COLS / 32u; b++) {
+        uint16_t d16 = 0x3400u; // 0.25h
+        uint8_t *bg = &hwg[r * rb + b * 18u], *bu = &hwu[r * rb + b * 18u];
+        memcpy(bg, &d16, 2); memcpy(bu, &d16, 2);
+        for (int j = 0; j < 16; j++) {
+          bg[2 + j] = (uint8_t)((((r * 7u + b * 3u + j) & 15u)) | ((((r * 5u + b + j) & 15u) << 4)));
+          bu[2 + j] = (uint8_t)((((r * 3u + b * 5u + j) & 15u)) | ((((r * 11u + b + j) & 15u) << 4)));
+        }
+      }
+    }
+    std::vector<float> hx(NT * COLS), hbg(NT * ROWS), hbu(NT * ROWS);
+    for (size_t i = 0; i < hx.size(); i++) hx[i] = 0.25f * detf((uint32_t)i + 13u);
+    for (size_t i = 0; i < hbg.size(); i++) hbg[i] = 0.2f * detf((uint32_t)i + 41u);
+    for (size_t i = 0; i < hbu.size(); i++) hbu[i] = 0.2f * detf((uint32_t)i + 71u);
+    uint8_t *dwg, *dwu;
+    float *dx, *dbg, *dbu, *dg_ref, *du_ref, *dy_ref, *dy_got;
+    uint32_t *dmask;
+    HIP_OK(hipMalloc(&dwg, hwg.size())); HIP_OK(hipMalloc(&dwu, hwu.size()));
+    HIP_OK(hipMalloc(&dx, hx.size() * 4)); HIP_OK(hipMalloc(&dbg, hbg.size() * 4)); HIP_OK(hipMalloc(&dbu, hbu.size() * 4));
+    HIP_OK(hipMalloc(&dg_ref, NT * ROWS * 4)); HIP_OK(hipMalloc(&du_ref, NT * ROWS * 4));
+    HIP_OK(hipMalloc(&dy_ref, NT * ROWS * 4)); HIP_OK(hipMalloc(&dy_got, NT * ROWS * 4));
+    HIP_OK(hipMalloc(&dmask, 4));
+    HIP_OK(hipMemcpy(dwg, hwg.data(), hwg.size(), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dwu, hwu.data(), hwu.size(), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dbg, hbg.data(), hbg.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dbu, hbu.data(), hbu.size() * 4, hipMemcpyHostToDevice));
+    CHECK(mv_strided(QTYPE_Q4_0, dwg, ROWS, COLS, dx, COLS, NT, dg_ref, ROWS, nullptr));
+    CHECK(mv_strided(QTYPE_Q4_0, dwu, ROWS, COLS, dx, COLS, NT, du_ref, ROWS, nullptr));
+    CHECK(ops_add(dg_ref, dbg, NT * ROWS, nullptr));
+    CHECK(ops_add(du_ref, dbu, NT * ROWS, nullptr));
+    CHECK(ops_swiglu(dg_ref, du_ref, ROWS, INFINITY, nullptr, NT, dy_ref, nullptr));
+    CHECK(mv_gate_up_add_swiglu(QTYPE_Q4_0, dwg, dwu, ROWS, COLS, dx, COLS, NT, dbg, dbu, ROWS, dy_got, ROWS, nullptr,
+                                nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<float> yr(NT * ROWS), yg(NT * ROWS);
+    HIP_OK(hipMemcpy(yr.data(), dy_ref, yr.size() * 4, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(yg.data(), dy_got, yg.size() * 4, hipMemcpyDeviceToHost));
+    CHECK(memcmp(yr.data(), yg.data(), yr.size() * 4) == 0);
+    // *live_mask == 0 skips the entire kernel (output untouched); non-zero executes 0-ULP identically
+    uint32_t msk = 0u;
+    std::vector<float> sent(NT * ROWS, -77.0f);
+    HIP_OK(hipMemcpy(dmask, &msk, 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dy_got, sent.data(), sent.size() * 4, hipMemcpyHostToDevice));
+    CHECK(mv_gate_up_add_swiglu(QTYPE_Q4_0, dwg, dwu, ROWS, COLS, dx, COLS, NT, dbg, dbu, ROWS, dy_got, ROWS, dmask,
+                                nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    HIP_OK(hipMemcpy(yg.data(), dy_got, yg.size() * 4, hipMemcpyDeviceToHost));
+    for (float v : yg) CHECK(v == -77.0f);
+    msk = 0x5u;
+    HIP_OK(hipMemcpy(dmask, &msk, 4, hipMemcpyHostToDevice));
+    CHECK(mv_gate_up_add_swiglu(QTYPE_Q4_0, dwg, dwu, ROWS, COLS, dx, COLS, NT, dbg, dbu, ROWS, dy_got, ROWS, dmask,
+                                nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    HIP_OK(hipMemcpy(yg.data(), dy_got, yg.size() * 4, hipMemcpyDeviceToHost));
+    CHECK(memcmp(yr.data(), yg.data(), yr.size() * 4) == 0);
+    HIP_OK(hipFree(dwg)); HIP_OK(hipFree(dwu)); HIP_OK(hipFree(dx)); HIP_OK(hipFree(dbg)); HIP_OK(hipFree(dbu));
+    HIP_OK(hipFree(dg_ref)); HIP_OK(hipFree(du_ref)); HIP_OK(hipFree(dy_ref)); HIP_OK(hipFree(dy_got)); HIP_OK(hipFree(dmask));
+  }
+
+  // 18c. ops_gather_sum m == 16 hoisted path: exact ascending j=0..15 bit-for-bit parity
+  {
+    constexpr uint32_t M = 16, N = 5, DIM = 512, NSRC = 64;
+    std::vector<float> hsrc(NSRC * DIM), href(N * DIM, 0.0f), hgot(N * DIM);
+    std::vector<int32_t> hidx(N * M);
+    for (size_t i = 0; i < hsrc.size(); i++) hsrc[i] = detf((uint32_t)i + 99u);
+    for (uint32_t t = 0; t < N; t++) {
+      for (uint32_t j = 0; j < M; j++) {
+        const int32_t id = (int32_t)((t * 17u + j * 5u) % NSRC);
+        hidx[t * M + j] = id;
+        for (uint32_t d = 0; d < DIM; d++) href[t * DIM + d] += hsrc[(size_t)id * DIM + d];
+      }
+    }
+    float *dsrc, *dy;
+    int32_t *didx;
+    HIP_OK(hipMalloc(&dsrc, hsrc.size() * 4)); HIP_OK(hipMalloc(&dy, hgot.size() * 4));
+    HIP_OK(hipMalloc(&didx, hidx.size() * 4));
+    HIP_OK(hipMemcpy(dsrc, hsrc.data(), hsrc.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(didx, hidx.data(), hidx.size() * 4, hipMemcpyHostToDevice));
+    CHECK(ops_gather_sum(dy, dsrc, didx, M, N, DIM, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    HIP_OK(hipMemcpy(hgot.data(), dy, hgot.size() * 4, hipMemcpyDeviceToHost));
+    CHECK(memcmp(href.data(), hgot.data(), href.size() * 4) == 0);
+    HIP_OK(hipFree(dsrc)); HIP_OK(hipFree(dy)); HIP_OK(hipFree(didx));
+  }
+  printf("  v0.38.3 new ops (lc_scale_conf_gate, mv_gate_up_add_swiglu Q4_0+mask, ops_gather_sum m=16) ok\n");
+}
+
 int main() {
   printf("test_hy4_safety_gpu:\n");
   test_forward_null_guards();
@@ -1698,6 +1880,7 @@ int main() {
   test_dfly21_loader_guards();
   test_mla_mm_and_stage_remap();
   test_bf16_hy4_shapes();
+  test_v0383_new_ops();
   printf("test_hy4_safety_gpu: ALL PASS\n");
   return 0;
 }
