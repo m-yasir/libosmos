@@ -222,9 +222,9 @@ bool launch_gate_up_fused_16(const q8::GateUp& g, uint32_t max_cnt, uint32_t cap
                              hipStream_t s) {
   const uint32_t gx = g.rows / LANE_Q8_VALUES;
   constexpr uint32_t threads = q8::kWave * q8::kFusedWaves;
-  constexpr uint32_t threads4 = q8::kWave * q8::kMultiFusedWaves<4>;
-  constexpr uint32_t threads8 = q8::kWave * q8::kMultiFusedWaves<8>;
-  constexpr uint32_t threads16 = q8::kWave * q8::kMultiFusedWaves<16>;
+  constexpr uint32_t threads4 = q8::kWave * q8::kMultiFusedWaves<4, T>;
+  constexpr uint32_t threads8 = q8::kWave * q8::kMultiFusedWaves<8, T>;
+  constexpr uint32_t threads16 = q8::kWave * q8::kMultiFusedWaves<16, T>;
   constexpr int w4 =
       (T == quant::kQ8_0 || T == quant::kQ4_128) ? 16 : (T == quant::kQ4_K ? 12 : (q8::kQuarters<T> ? 8 : 12));
   constexpr int w8 = q8::kQuarters<T> ? 8 : 12;
@@ -286,9 +286,9 @@ bool launch_gate_up_fused_32(const q8::GateUp& g, uint32_t max_cnt, uint32_t cap
                              hipStream_t s) {
   const uint32_t gx = g.rows / LANE_Q8_VALUES;
   constexpr uint32_t threads = q8::kWave * q8::kFusedWaves;
-  constexpr uint32_t threads4 = q8::kWave * q8::kMultiFusedWaves<4>;
-  constexpr uint32_t threads8 = q8::kWave * q8::kMultiFusedWaves<8>;
-  constexpr uint32_t threads16 = q8::kWave * q8::kMultiFusedWaves<16>;
+  constexpr uint32_t threads4 = q8::kWave * q8::kMultiFusedWaves<4, T>;
+  constexpr uint32_t threads8 = q8::kWave * q8::kMultiFusedWaves<8, T>;
+  constexpr uint32_t threads16 = q8::kWave * q8::kMultiFusedWaves<16, T>;
   constexpr int w4 = T == quant::kQ8_0 ? 16 : (q8::kQuarters<T> ? 8 : 12);
   constexpr int w8 = q8::kQuarters<T> ? 6 : 12;
   constexpr int w16 = q8::kQuarters<T> ? 6 : 8;

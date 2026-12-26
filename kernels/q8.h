@@ -53,11 +53,11 @@ constexpr int kFusedWaves = 16;
 // MAX_NT > 4 fused gate+up kernels to spill. On HIP (gfx1151), MAX_NT == 8 with 8 waves/block (256 threads = 4
 // waves/SIMD) fits 3 WGs/CU = 12 waves/SIMD instead of 1 WG/CU = 8 waves/SIMD (+50% occupancy, 0 spills).
 #if defined(__CUDACC__)
-template <int MAX_NT>
+template <int MAX_NT, quant::Type T = quant::kQ8_0>
 constexpr int kMultiFusedWaves = MAX_NT > 4 ? 8 : kFusedWaves;
 #else
-template <int MAX_NT>
-constexpr int kMultiFusedWaves = MAX_NT == 8 ? 8 : kFusedWaves;
+template <int MAX_NT, quant::Type T = quant::kQ8_0>
+constexpr int kMultiFusedWaves = (T == quant::kQ4_128 && MAX_NT == 8) ? 8 : kFusedWaves;
 #endif
 
 template <int NT> constexpr int kGroupWaves = NT <= 4 ? kFullWaves : (NT <= 8 ? 12 : 8);
@@ -427,7 +427,7 @@ __device__ inline __attribute__((always_inline)) void up_crelu2_multi_body_16(
     int32_t cm, const int32_t* __restrict__ xin, const int8_t* __restrict__ q, const float* __restrict__ d,
     float clamp_scale, float inv_clamp, const float* __restrict__ scale, int8_t* __restrict__ hq,
     float* __restrict__ hqd, float (*lds_h)[32], uint32_t* sh_xr) {
-  constexpr int W = kMultiFusedWaves<MAX_NT>;
+  constexpr int W = kMultiFusedWaves<MAX_NT, T>;
   constexpr bool kShXr = MAX_NT > 4;
   const uint32_t* xr_ptr = kShXr ? sh_xr : nullptr;
   if constexpr (kShXr) {
@@ -462,7 +462,7 @@ __device__ inline __attribute__((always_inline)) void up_crelu2_multi_body_16(
 }
 
 template <quant::Type T, int MAX_NT, int WAVES_EU>
-__global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>) osmos_waves_per_eu(WAVES_EU)
+__global__ __launch_bounds__((kWave * kMultiFusedWaves<MAX_NT, T>)) osmos_waves_per_eu(WAVES_EU)
 void up_crelu2_multi_16_kernel(const uint8_t* const* __restrict__ w, const int32_t* __restrict__ cnt,
                                const int32_t* __restrict__ xrow, const int32_t* __restrict__ xin, uint32_t rows,
                                uint32_t cols, const int8_t* __restrict__ q, const float* __restrict__ d,
@@ -491,8 +491,7 @@ __device__ inline __attribute__((always_inline)) void gate_up_fused_body_16(
   constexpr int kPasses = 16 / WAVES;
   const int lane = threadIdx.x & 31, ll = lane & 15, wave = threadIdx.x >> 5;
   const uint64_t rbytes = row_bytes<T>(cols);
-#pragma unroll 1
-  for (int p = 0; p < kPasses; p++) {
+  auto run_pass = [&](int p) {
     const uint32_t local_row = (uint32_t) ((p * WAVES + wave) * 2) + (uint32_t) (lane >> 4);
     const uint32_t row = row0 + local_row;
     const uint64_t off = (uint64_t) (row < rows ? row : 0u) * rbytes;
@@ -504,6 +503,12 @@ __device__ inline __attribute__((always_inline)) void gate_up_fused_body_16(
         lds_h[t][local_row] = activate(act_kind, ag[t], au[t], act, r0 + t);
       }
     }
+  };
+  if constexpr (kPasses == 1) {
+    run_pass(0);
+  } else {
+#pragma unroll 1
+    for (int p = 0; p < kPasses; p++) run_pass(p);
   }
   __syncthreads();
 #pragma unroll
@@ -533,16 +538,16 @@ void gate_up_fused_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_
 
 template <quant::Type T, int MAX_NT, int WAVES_EU, int MIN_NT = 1>
 #if defined(__CUDACC__)
-__global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>, (MAX_NT == 8 && MIN_NT >= 5) ? 2 : 1)
+__global__ __launch_bounds__((kWave * kMultiFusedWaves<MAX_NT, T>), (MAX_NT == 8 && MIN_NT >= 5) ? 2 : 1)
 #else
-__global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>) osmos_waves_per_eu(WAVES_EU)
+__global__ __launch_bounds__((kWave * kMultiFusedWaves<MAX_NT, T>)) osmos_waves_per_eu(WAVES_EU)
 #endif
 void gate_up_multi_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const* __restrict__ wu,
                              const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
                              const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,
                              const int8_t* __restrict__ q, const float* __restrict__ d, int act_kind, ActArgs act,
                              int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
-  constexpr int W = kMultiFusedWaves<MAX_NT>;
+  constexpr int W = kMultiFusedWaves<MAX_NT, T>;
   constexpr bool kShXr = (osmos_cuda || T != quant::kIQ1_M) && MAX_NT > 4;
   const uint32_t m = blockIdx.y;
   const int32_t cm = cnt[m];
@@ -759,14 +764,14 @@ __device__ inline __attribute__((always_inline)) void gate_up_fused_body_32_seq(
 }
 
 template <quant::Type T, int MAX_NT, int WAVES_EU>
-__global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>) osmos_waves_per_eu(WAVES_EU)
+__global__ __launch_bounds__((kWave * kMultiFusedWaves<MAX_NT, T>)) osmos_waves_per_eu(WAVES_EU)
 void gate_up_multi_32_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const* __restrict__ wu,
                              const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
                              const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,
                              const int8_t* __restrict__ q, const float* __restrict__ d, int act_kind, ActArgs act,
                              int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
   static_assert(MAX_NT >= 4, "gate_up_multi_32_kernel: MAX_NT >= 4");
-  constexpr int W = kMultiFusedWaves<MAX_NT>;
+  constexpr int W = kMultiFusedWaves<MAX_NT, T>;
   constexpr bool kShXr = (osmos_cuda || T != quant::kIQ1_M) && MAX_NT > 4;
   const uint32_t m = blockIdx.y;
   const int32_t cm = cnt[m];
