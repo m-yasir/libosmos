@@ -200,6 +200,10 @@ bool hy4_dfly_fuse012_add(float *h, uint32_t rows, const float *fused, const flo
 bool hy4_dfly_lc_scale_conf(float *lc_low, uint32_t rank, const float *slot_scale, const float *z, uint32_t z_stride,
                             uint32_t dim, const float *conf_w, float conf_b, bool conf_with_lc, uint32_t lanes,
                             float *out_conf, void *stream);
+bool hy4_dfly_lc_scale_conf_gate(float *lc_low, uint32_t rank, const float *slot_scale, const float *z,
+                                 uint32_t z_stride, uint32_t dim, const float *conf_w, float conf_b, bool conf_with_lc,
+                                 uint32_t lanes, float *out_conf, uint32_t step, float conf_min, float cum_min,
+                                 float *cum, uint32_t *live_step, void *stream);
 
 #endif
 

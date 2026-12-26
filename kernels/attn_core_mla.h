@@ -1084,8 +1084,9 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
         const float dd = (float) __ushort_as_half(wq.d);
 #pragma unroll
         for (int c = 0; c < 4; c++) {
-          const uint32_t w = wq.cq[c];
-          *(float4*) &tile[wave][d0 + 4 * c] = make_float4(
+          const uint32_t cr = ((uint32_t) c + (bl & 3u)) & 3u;
+          const uint32_t w = cr == 0u ? wq.cq[0] : cr == 1u ? wq.cq[1] : cr == 2u ? wq.cq[2] : wq.cq[3];
+          *(float4*) &tile[wave][d0 + 4u * cr] = make_float4(
               dd * (int8_t) w, dd * (int8_t) (w >> 8), dd * (int8_t) (w >> 16), dd * (int8_t) (w >> 24));
         }
         if (lane < 16u) *(float4*) &tile[wave][512u + 4u * lane] = wq.rp;

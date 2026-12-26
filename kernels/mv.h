@@ -1685,7 +1685,10 @@ template <quant::Type T, int NT, int U, bool AddBias = false>
 __global__ __launch_bounds__(kWave* kWavesPerBlock) void gate_up_swiglu_kernel(
     const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, uint32_t rows, uint32_t cols,
     const float* __restrict__ x, uint32_t xs, const float* __restrict__ zg, const float* __restrict__ zu, uint32_t zs,
-    float* __restrict__ y, uint32_t ys) {
+    float* __restrict__ y, uint32_t ys, const uint32_t* __restrict__ live_mask) {
+  if constexpr (AddBias) {
+    if (live_mask && !*live_mask) return;
+  }
   const uint32_t r = blockIdx.x * kWavesPerBlock + threadIdx.x / kWave;
   const int lane = threadIdx.x % kWave;
   if (r >= rows) return;
@@ -1721,7 +1724,11 @@ template <quant::Type T, int P, int NW, bool AddBias = false>
 __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_kernel(
     const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, uint32_t rows, uint32_t cols,
     const float* __restrict__ x, uint32_t xs, uint32_t n_tok, const float* __restrict__ zg,
-    const float* __restrict__ zu, uint32_t zs, float* __restrict__ y, uint32_t ys) {
+    const float* __restrict__ zu, uint32_t zs, float* __restrict__ y, uint32_t ys,
+    const uint32_t* __restrict__ live_mask) {
+  if constexpr (AddBias) {
+    if (live_mask && !*live_mask) return;
+  }
   __shared__ float4 xl[NW][2][kWave];
   constexpr int R = 2 * P;
   constexpr int threads = kWave * kWavesPerBlock;
@@ -1854,24 +1861,25 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
 template <quant::Type T, int NT, int U, bool AddBias = false>
 bool gate_up_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32_t cols, const float* x, uint32_t xs,
                            float* y, uint32_t ys, hipStream_t s, const float* zg = nullptr, const float* zu = nullptr,
-                           uint32_t zs = 0u) {
+                           uint32_t zs = 0u, const uint32_t* live_mask = nullptr) {
   const uint64_t gx = ((uint64_t) rows + kWavesPerBlock - 1u) / kWavesPerBlock;
   if (!gx || gx > 0xffffffffull) return false;
   gate_up_swiglu_kernel<T, NT, U, AddBias><<<(uint32_t) gx, kWave * kWavesPerBlock, 0, s>>>(
-      (const uint8_t*) wg, (const uint8_t*) wu, rows, cols, x, xs, zg, zu, zs, y, ys);
+      (const uint8_t*) wg, (const uint8_t*) wu, rows, cols, x, xs, zg, zu, zs, y, ys, live_mask);
   return hipGetLastError() == hipSuccess;
 }
 
 template <quant::Type T, int P, int NW, bool AddBias = false>
 bool wide_gate_up_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32_t cols, const float* x,
                                 uint32_t xs, uint32_t n_tok, float* y, uint32_t ys, hipStream_t s,
-                                const float* zg = nullptr, const float* zu = nullptr, uint32_t zs = 0u) {
+                                const float* zg = nullptr, const float* zu = nullptr, uint32_t zs = 0u,
+                                const uint32_t* live_mask = nullptr) {
   const uint64_t per_block = (uint64_t) kWavesPerBlock * P;
   const uint64_t gx = ((uint64_t) rows + per_block - 1u) / per_block;
   const uint64_t gy = ((uint64_t) n_tok + NW - 1u) / NW;
   if (!gx || gx > 0xffffffffull || !gy || gy > 65535u) return false;
   wide_gate_up_swiglu_kernel<T, P, NW, AddBias><<<dim3((uint32_t) gx, (uint32_t) gy), kWave * kWavesPerBlock, 0, s>>>(
-      (const uint8_t*) wg, (const uint8_t*) wu, rows, cols, x, xs, n_tok, zg, zu, zs, y, ys);
+      (const uint8_t*) wg, (const uint8_t*) wu, rows, cols, x, xs, n_tok, zg, zu, zs, y, ys, live_mask);
   return hipGetLastError() == hipSuccess;
 }
 

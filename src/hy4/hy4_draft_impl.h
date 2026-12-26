@@ -49,7 +49,8 @@ struct Hy4Dfly
   uint8_t *scratch_own;
   int32_t *sel, *n_sel;
   float *h, *xn, *cat, *y, *qr, *qres, *q, *kva, *gt, *qa, *olat, *ao, *out, *ga, *up, *act, *z, *e, *c;
-  float *lc_low, *lc_delta;
+  float *lc_low, *lc_delta, *cum;
+  uint32_t *live_step;
   float *logits;
   void *x16, *pick_scr, *ev;
   /* Coherent mapped host/device controls (zero H2D/D2H copies per pass) */

@@ -706,12 +706,24 @@ bool launch(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream
 #endif
         return launch_gemm<T, S>(m, cols, x16, n, s);
       }
-      // Tall Q4_0 matrices (e.g. DFly2.1 lm_head 120832x3072) at multi-stream N=17..64: gemm_kernel beats
-      // tile<CT=2/4> (+18% at N=32, +34% at N=64, 0 spills, 0-ULP identical).
+      // Tall Q4_0 matrices (e.g. DFly2.1 layers + lm_head 120832x3072) at multi-stream N=17..64: gemm_kernel beats
+      // tile<CT=2/4> (+18% at N=32, +34% at N=64, 0 spills, 0-ULP identical). On HIP, BN=64 (2,1,2,4,PipeB) avoids
+      // launch_gemm's BN=256 (75% dead column waves at N=33..64).
       if constexpr (T == quant::kQ4_0) {
         const uint32_t rows = m.rows[0] > m.rows[1] ? m.rows[0] : m.rows[1];
-        if (rows >= 8192u && n > mm::kTile) {
-          if (n > 2u * mm::kTile) return launch_gemm<T, S>(m, cols, x16, n, s);
+        if (n > 2u * mm::kTile) {
+#if !defined(__CUDACC__)
+          if (rows >= 3072u) {
+            const uint32_t gx = (rows + 63u) / 64u, gy = m.w[1] ? 2u : 1u, gz = (n + 63u) / 64u;
+            mm::gemm_kernel<T, S, 2, 1, 2, 4, true><<<dim3(gx, gy, gz), 256, 0, s>>>(
+                (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
+                m.y[0], m.y[1], m.ys[0], m.ys[1]);
+            return hipGetLastError() == hipSuccess;
+          }
+#else
+          if (rows >= 8192u) return launch_gemm<T, S>(m, cols, x16, n, s);
+#endif
+        } else if (rows >= 8192u && n > mm::kTile) {
           const uint32_t gx = (rows + 63u) / 64u, gy = m.w[1] ? 2u : 1u, gz = (n + 31u) / 32u;
           mm::gemm_kernel<T, S, 1, 1, 4, 2, true><<<dim3(gx, gy, gz), 256, 0, s>>>(
               (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,

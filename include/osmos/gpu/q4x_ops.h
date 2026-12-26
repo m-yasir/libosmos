@@ -438,6 +438,9 @@ bool q4x_df_markov_pick(uint32_t type, const void *w, const float *x, const floa
 bool q4x_df_markov_pick_finite(uint32_t type, const void *w, const float *x, const float *logits,
                                uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok, int32_t *out,
                                void *scratch, void *stream);
+bool q4x_df_markov_pick_finite_masked(uint32_t type, const void *w, const float *x, const float *logits,
+                                      uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
+                                      int32_t *out, void *scratch, const uint32_t *live_mask, void *stream);
 bool q4x_df_markov_pick_embed(uint32_t w2_type, const void *w2, uint32_t w1_type, const void *w1, const int32_t *prev,
                               float *mrow_out, const float *logits, uint32_t logits_stride, uint32_t rows,
                               uint32_t cols, uint32_t n_tok, int32_t *out, void *scratch, void *stream);

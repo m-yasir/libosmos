@@ -185,13 +185,14 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
     return hy4_dfly_free(f), osmos_fail(err, "DFly2: missing hidden_correction or logit_correction");
   d->lc = lcg != NULL;
   d->sample_from_anchor = d->lc;
-  d->corr_type = d->q8 ? (d->lc ? QTYPE_Q4_0 : QTYPE_Q8_0) : QTYPE_BF16;
+  d->wtype = d->q8 ? (d->lc ? QTYPE_Q4_0 : QTYPE_Q8_0) : QTYPE_BF16;
+  d->corr_type = d->wtype;
   const GgufTensor *eg1_raw = gguf_tensor(d->st, DFLY_PREFIX "mtp_fusion.gate1");
   const GgufTensor *eg2_raw = gguf_tensor(d->st, DFLY_PREFIX "mtp_fusion.gate2");
   if ((eg1_raw != NULL) != (eg2_raw != NULL))
     return hy4_dfly_free(f), osmos_fail(err, "DFly2: incomplete fuse012 gates (gate1/gate2)");
   d->fuse012 = eg1_raw != NULL;
-  d->ehtype = d->fuse012 ? d->wtype : (q8 ? QTYPE_Q8_0 : QTYPE_F32);
+  d->ehtype = q8 ? QTYPE_Q8_0 : (d->fuse012 ? QTYPE_BF16 : QTYPE_F32);
 
   const GgufTensor *ss_raw = d->lc ? gguf_tensor(d->st, DFLY_PREFIX "logit_correction.slot_scale") : NULL;
   if (d->lc)
@@ -302,7 +303,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   {
     if (d->fuse012)
     { /* fuse012 applies per-slot gates (gate, gate1, gate2) at runtime; keep eh_proj un-folded */
-      ok = (matrix(d, eh, pin, &d->eh) && small_finite(&d->bufs, d->st, eg, &d->gate0) &&
+      ok = (matrix_as(d, eh, d->ehtype, pin, &d->eh) && small_finite(&d->bufs, d->st, eg, &d->gate0) &&
             small_finite(&d->bufs, d->st, eg1, &d->gate1) && small_finite(&d->bufs, d->st, eg2, &d->gate2)) ||
            fail_dfly(f, err, "DFly2: fuse012 tensors not read into GPU memory");
     }
@@ -467,6 +468,8 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
       {(void **)&d->e, N * D * F},
       {(void **)&d->c, d->lc ? 0 : N * D * F},
       {(void **)&d->lc_low, d->lc ? N * d->lc_rank * F : 0},
+      {(void **)&d->cum, d->lc && d->conf_w ? N * F : 0},
+      {(void **)&d->live_step, d->lc && d->conf_w ? ((uint64_t)d->max_drafts + 1) * sizeof(uint32_t) : 0},
       {(void **)&d->logits, (d->lc ? R : N) * V * F},
       {(void **)&d->lc_delta, d->lc && !lc_fused_cap ? N * V * F : 0},
       {(void **)&d->x16, X16 * wide * 2},

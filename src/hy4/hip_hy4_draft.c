@@ -277,18 +277,23 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
                       mat(df, d->corr_type, d->corr_zu, d->corr_ff, D, d->xn, n, d->up);
     }
     const bool fuse_lc = d->conf_w && q4x_df_markov_takes(d->corr_type, d->lc_rank, lanes);
+    const bool gpu_gate = fuse_lc && d->cum && d->live_step;
+    if (ok && gpu_gate)
+      ok = hipMemsetAsync(d->live_step, 0, (size_t)(most + 1) * sizeof(uint32_t), (hipStream_t)df->st) == hipSuccess;
     for (uint32_t step = 0; ok && step < most; step++)
     {
       const int32_t *prev = step == 0 ? d->y_ids : d->pick + (uint64_t)(step - 1) * lanes;
       const uint32_t slot = d->sample_from_anchor ? step : step + 1;
       const float *z_row = d->z + (uint64_t)slot * D;
+      const uint32_t *step_mask = (gpu_gate && step > 0) ? d->live_step + step : NULL;
+      const uint32_t *pick_mask = gpu_gate ? d->live_step + step + 1 : NULL;
       const MvOut corr_outs[2] = {{d->ga, d->corr_ff, d->corr_ff}, {d->up, d->corr_ff, d->corr_ff}};
       ok = q4x_rows(emb->type, hy4_dev(df, emb), erow, D, prev, lanes, d->e, df->st) &&
            (d->corr_split
                 ? ops_rms(d->e, D, D, d->embed_norm, eps, lanes, d->cat, D, df->st) &&
                       mv_gate_up_add_swiglu(d->corr_type, d->corr_eg, d->corr_eu, d->corr_ff, D, d->cat, D, lanes,
                                             d->ga + (uint64_t)slot * d->corr_ff, d->up + (uint64_t)slot * d->corr_ff,
-                                            R * d->corr_ff, d->act, d->corr_ff, df->st)
+                                            R * d->corr_ff, d->act, d->corr_ff, step_mask, df->st)
                 : hy4_dfly_cat_rms(z_row, R * D, NULL, d->e, D, NULL, d->hidden_norm, d->embed_norm, eps, D, lanes,
                                    d->cat, df->st) &&
                       (corr_fused ? mv_gate_up_swiglu(d->corr_type, d->corr_gu, (const uint8_t *)d->corr_gu + corr_half,
@@ -298,14 +303,15 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
                                              df->st) &&
                                         ops_swiglu(d->ga, d->up, d->corr_ff, INFINITY, NULL, lanes, d->act, df->st))) &&
            mat(df, d->corr_type, d->corr_down, d->lc_rank, d->corr_ff, d->act, lanes, d->lc_low) &&
-           hy4_dfly_lc_scale_conf(d->lc_low, d->lc_rank, d->slot_scale ? d->slot_scale + step : NULL, z_row, R * D, D,
-                                  d->conf_w, d->conf_b, d->conf_with_lc, lanes,
-                                  d->conf_w ? d->prob + (uint64_t)step * lanes : NULL, df->st) &&
+           hy4_dfly_lc_scale_conf_gate(d->lc_low, d->lc_rank, d->slot_scale ? d->slot_scale + step : NULL, z_row, R * D,
+                                       D, d->conf_w, d->conf_b, d->conf_with_lc, lanes,
+                                       d->conf_w ? d->prob + (uint64_t)step * lanes : NULL, step, conf_min, cum_min,
+                                       gpu_gate ? d->cum : NULL, gpu_gate ? d->live_step : NULL, df->st) &&
            (fuse_lc
                 ? hy4_draft_part(df, 26, &pt) &&
-                      q4x_df_markov_pick_finite(d->corr_type, d->lc_out, d->lc_low, d->logits + (uint64_t)slot * V,
-                                                R * V, V, d->lc_rank, lanes, d->pick + (uint64_t)step * lanes,
-                                                d->pick_scr, df->st)
+                      q4x_df_markov_pick_finite_masked(d->corr_type, d->lc_out, d->lc_low,
+                                                       d->logits + (uint64_t)slot * V, R * V, V, d->lc_rank, lanes,
+                                                       d->pick + (uint64_t)step * lanes, d->pick_scr, pick_mask, df->st)
                 : mat(df, d->corr_type, d->lc_out, V, d->lc_rank, d->lc_low, lanes, d->lc_delta) &&
                       hy4_draft_part(df, 26, &pt) &&
                       (d->conf_w ? hy4_dfly_add_argmax_fast(d->logits + (uint64_t)slot * V, R * V, d->lc_delta, V,

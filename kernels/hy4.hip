@@ -2826,12 +2826,15 @@ extern "C" bool hy4_dfly_fuse012_add(float* h, uint32_t rows, const float* fused
 }
 
 // DFly2.1 logit correction slot_scale (in-place on lc_low) + confidence_head sigmoid(dot(conf_w, [z; lc_low]) + conf_b)
+// + optional zero-sync GPU early-stop gating (updates cum[lane] and live_step[step+1] identically to draft_accept)
 __global__ __launch_bounds__(kThreads) void dfly_lc_scale_conf_kernel(
     float* __restrict__ lc_low, uint32_t rank, const float* __restrict__ slot_scale, const float* __restrict__ z,
     uint32_t z_stride, uint32_t dim, const float* __restrict__ conf_w, float conf_b, bool conf_with_lc,
-    float* __restrict__ out_conf) {
+    float* __restrict__ out_conf, uint32_t step, float conf_min, float cum_min, float* __restrict__ cum,
+    uint32_t* __restrict__ live_step) {
   __shared__ float lds[kThreads];
   const uint32_t lane = blockIdx.x, t = threadIdx.x;
+  if (live_step && step > 0u && !(live_step[step] & (1u << lane))) return;
   const float sc = slot_scale ? *slot_scale : 1.0f;
   float* low = lc_low + (uint64_t) lane * rank;
   float acc = 0.0f;
@@ -2846,19 +2849,40 @@ __global__ __launch_bounds__(kThreads) void dfly_lc_scale_conf_kernel(
   }
   if (conf_w) {
     const float s = block_sum<kThreads>(acc, lds) + conf_b;
-    if (t == 0) out_conf[lane] = isfinite(s) ? 1.0f / (1.0f + expf(-s)) : NAN;
+    if (t == 0) {
+      const float p = isfinite(s) ? 1.0f / (1.0f + expf(-s)) : NAN;
+      out_conf[lane] = p;
+      if (live_step && cum) {
+        const float prev = step == 0u ? 1.0f : cum[lane];
+        const float next = prev * p;
+        const bool keep = (p >= conf_min && p <= 1.0f && next >= cum_min);
+        cum[lane] = keep ? next : 0.0f;
+        if (keep) atomicOr(&live_step[step + 1u], 1u << lane);
+      }
+    }
   }
+}
+
+extern "C" bool hy4_dfly_lc_scale_conf_gate(float* lc_low, uint32_t rank, const float* slot_scale, const float* z,
+                                            uint32_t z_stride, uint32_t dim, const float* conf_w, float conf_b,
+                                            bool conf_with_lc, uint32_t lanes, float* out_conf, uint32_t step,
+                                            float conf_min, float cum_min, float* cum, uint32_t* live_step,
+                                            void* stream) {
+  if (!lc_low || !rank || !lanes || lanes > HY4_RUNS_MAX) return false;
+  if (conf_w && (!z || !dim || z_stride < dim || !out_conf || !std::isfinite(conf_b))) return false;
+  if (live_step && (!conf_w || !cum)) return false;
+  if (!slot_scale && !conf_w) return true;
+  dfly_lc_scale_conf_kernel<<<lanes, kThreads, 0, st(stream)>>>(lc_low, rank, slot_scale, z, z_stride, dim, conf_w,
+                                                                conf_b, conf_with_lc, out_conf, step, conf_min, cum_min,
+                                                                cum, live_step);
+  return ok();
 }
 
 extern "C" bool hy4_dfly_lc_scale_conf(float* lc_low, uint32_t rank, const float* slot_scale, const float* z,
                                        uint32_t z_stride, uint32_t dim, const float* conf_w, float conf_b,
                                        bool conf_with_lc, uint32_t lanes, float* out_conf, void* stream) {
-  if (!lc_low || !rank || !lanes || lanes > HY4_RUNS_MAX) return false;
-  if (conf_w && (!z || !dim || z_stride < dim || !out_conf || !std::isfinite(conf_b))) return false;
-  if (!slot_scale && !conf_w) return true;
-  dfly_lc_scale_conf_kernel<<<lanes, kThreads, 0, st(stream)>>>(lc_low, rank, slot_scale, z, z_stride, dim, conf_w,
-                                                                conf_b, conf_with_lc, out_conf);
-  return ok();
+  return hy4_dfly_lc_scale_conf_gate(lc_low, rank, slot_scale, z, z_stride, dim, conf_w, conf_b, conf_with_lc, lanes,
+                                     out_conf, 0u, 0.0f, 0.0f, nullptr, nullptr, stream);
 }
 
 // Fused dual-half RMSNorm into concatenated [2 * dim] row (used by DFly2 fusion + 5 correction steps, 0-ULP exact)
