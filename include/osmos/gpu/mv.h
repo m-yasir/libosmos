@@ -49,6 +49,10 @@ bool mv_slabs(const MvSlab *s, uint32_t n, uint32_t n_tok, void *stream);
 bool mv_gate_up_swiglu_ok(uint32_t type);
 bool mv_gate_up_swiglu(uint32_t type, const void *wg, const void *wu, uint32_t rows, uint32_t cols, const float *x,
                        uint32_t x_stride, uint32_t n_tok, float *y, uint32_t y_stride, void *stream);
+/* fused gate + up + precomputed per-token residual add + SwiGLU: silu(wg x + zg) * (wu x + zu) (Q4_0 / Q8_0 / BF16) */
+bool mv_gate_up_add_swiglu(uint32_t type, const void *wg, const void *wu, uint32_t rows, uint32_t cols, const float *x,
+                           uint32_t x_stride, uint32_t n_tok, const float *zg, const float *zu, uint32_t z_stride,
+                           float *y, uint32_t y_stride, void *stream);
 /* fused single-matrix decode matvec + clamped squared-ReLU (0-ULP identical to mv_strided + m5_clamped_relu2) */
 bool mv_strided_crelu2_ok(uint32_t type);
 bool mv_strided_crelu2(uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x, uint32_t x_stride,

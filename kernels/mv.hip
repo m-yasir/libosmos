@@ -730,51 +730,55 @@ extern "C" bool mv_joint(uint32_t type, const void* w, uint32_t cols, const floa
 
 namespace {
 
-template <quant::Type T, int NT>
+template <quant::Type T, int NT, bool AddBias = false>
 bool swiglu_nt(const void* wg, const void* wu, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, float* y,
-               uint32_t ys, hipStream_t s) {
+               uint32_t ys, hipStream_t s, const float* zg = nullptr, const float* zu = nullptr, uint32_t zs = 0u) {
   if constexpr (T == quant::kQ8_0) {
-    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 4>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else if constexpr (NT <= 4) return mv::gate_up_swiglu_launch<T, NT, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else return mv::gate_up_swiglu_launch<T, NT, 1>(wg, wu, rows, cols, x, xs, y, ys, s);
+    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 4, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    else if constexpr (NT <= 4) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    else return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
   } else if constexpr (T == quant::kQ4_0) {
-    if constexpr (NT <= 2) return mv::gate_up_swiglu_launch<T, NT, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else if constexpr (NT <= 6) return mv::gate_up_swiglu_launch<T, NT, 1>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else return mv::wide_gate_up_swiglu_launch<T, 2, NT>(wg, wu, rows, cols, x, xs, NT, y, ys, s);
+    if constexpr (NT <= 2) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    else if constexpr (NT <= 6) return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    else return mv::wide_gate_up_swiglu_launch<T, 2, NT, AddBias>(wg, wu, rows, cols, x, xs, NT, y, ys, s, zg, zu, zs);
   } else if constexpr (T == quant::kBF16) {
-    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 4>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else if constexpr (NT <= 4) return mv::gate_up_swiglu_launch<T, NT, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else return mv::gate_up_swiglu_launch<T, NT, 1>(wg, wu, rows, cols, x, xs, y, ys, s);
+    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 4, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    else if constexpr (NT <= 4) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    else return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
   } else {
-    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else return mv::gate_up_swiglu_launch<T, NT, 1>(wg, wu, rows, cols, x, xs, y, ys, s);
+    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    else return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
   }
 }
 
-template <quant::Type T>
+template <quant::Type T, bool AddBias = false>
 bool swiglu_by_tokens(const void* wg, const void* wu, uint32_t rows, uint32_t cols, const float* x, uint32_t xs,
-                      uint32_t n_tok, float* y, uint32_t ys, hipStream_t s) {
+                      uint32_t n_tok, float* y, uint32_t ys, hipStream_t s, const float* zg = nullptr,
+                      const float* zu = nullptr, uint32_t zs = 0u) {
   if (!wg || !wu || !x || !y || !rows || !cols || !n_tok || (uintptr_t) x % 16) return false;
   if (n_tok > 1 && ys < rows) return false;
+  if constexpr (AddBias) {
+    if (!zg || !zu || (n_tok > 1 && zs < rows)) return false;
+  }
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;
   if (n_tok > MV_MAX_TOKENS) {
     if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
-      if (n_tok <= 12) return mv::wide_gate_up_swiglu_launch<T, 2, 12>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
-      return mv::wide_gate_up_swiglu_launch<T, 2, 16>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
+      if (n_tok <= 12) return mv::wide_gate_up_swiglu_launch<T, 2, 12, AddBias>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs);
+      return mv::wide_gate_up_swiglu_launch<T, 2, 16, AddBias>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs);
     }
-    if (use_wide16(n_tok)) return mv::wide_gate_up_swiglu_launch<T, 1, 16>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
-    return mv::wide_gate_up_swiglu_launch<T, 1, 12>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
+    if (use_wide16(n_tok)) return mv::wide_gate_up_swiglu_launch<T, 1, 16, AddBias>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs);
+    return mv::wide_gate_up_swiglu_launch<T, 1, 12, AddBias>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs);
   }
   switch (n_tok) {
-    case 1: return swiglu_nt<T, 1>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 2: return swiglu_nt<T, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 3: return swiglu_nt<T, 3>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 4: return swiglu_nt<T, 4>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 5: return swiglu_nt<T, 5>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 6: return swiglu_nt<T, 6>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 7: return swiglu_nt<T, 7>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 8: return swiglu_nt<T, 8>(wg, wu, rows, cols, x, xs, y, ys, s);
+    case 1: return swiglu_nt<T, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    case 2: return swiglu_nt<T, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    case 3: return swiglu_nt<T, 3, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    case 4: return swiglu_nt<T, 4, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    case 5: return swiglu_nt<T, 5, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    case 6: return swiglu_nt<T, 6, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    case 7: return swiglu_nt<T, 7, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
+    case 8: return swiglu_nt<T, 8, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs);
     default: return false;
   }
 }
@@ -804,6 +808,19 @@ extern "C" bool mv_gate_up_swiglu(uint32_t type, const void* wg, const void* wu,
 #define CASE(T) case quant::T: return swiglu_by_tokens<quant::T>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
     MV_JOINT_TYPES(CASE)
 #undef CASE
+    default: return false;
+  }
+}
+
+extern "C" bool mv_gate_up_add_swiglu(uint32_t type, const void* wg, const void* wu, uint32_t rows, uint32_t cols,
+                                      const float* x, uint32_t xs, uint32_t n_tok, const float* zg, const float* zu,
+                                      uint32_t zs, float* y, uint32_t ys, void* stream) {
+  if (!wg || !wu || !x || !zg || !zu || !y || !rows || !cols || !n_tok) return false;
+  const hipStream_t s = (hipStream_t) stream;
+  switch (type) {
+    case quant::kQ4_0: return swiglu_by_tokens<quant::kQ4_0, true>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs);
+    case quant::kQ8_0: return swiglu_by_tokens<quant::kQ8_0, true>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs);
+    case quant::kBF16: return swiglu_by_tokens<quant::kBF16, true>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs);
     default: return false;
   }
 }

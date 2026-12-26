@@ -81,18 +81,15 @@ static bool split_kvb(GpuBufs *b, const Gguf *g, const GgufTensor *t, uint32_t H
   return ok;
 }
 
-/* a matrix of the file to the GPU: as BF16, or q8 its Q8_0 */
-static bool matrix(struct Hy4Dfly *d, const GgufTensor *t, void *pin, const void **dev)
+/* a matrix of the file to the GPU: BF16, Q8_0, or Q4_0 */
+static bool matrix_as(struct Hy4Dfly *d, const GgufTensor *t, uint32_t qtype, void *pin, const void **dev)
 {
   void **slot = &d->dev[t - d->st->tensors];
   if (!*slot)
   {
-    if (d->q8)
+    if (qtype == QTYPE_Q4_0 || qtype == QTYPE_Q8_0)
     {
-      float *x = tensor_f32(d->st, t, &(uint64_t){0});
-      const bool ok = gpu_q8_up(&d->bufs, x, t->dims[1], (uint32_t)t->dims[0], slot);
-      free(x);
-      if (!ok)
+      if (!gpu_head_quant_up(&d->bufs, d->st, t, qtype == QTYPE_Q4_0, slot))
         return false;
     }
     else if (gpu_read_tensor(d->bufs.ledger, d->st, t, pin, GPU_READ_PIECE, slot) ||
@@ -105,6 +102,11 @@ static bool matrix(struct Hy4Dfly *d, const GgufTensor *t, void *pin, const void
   }
   *dev = *slot;
   return true;
+}
+
+static bool matrix(struct Hy4Dfly *d, const GgufTensor *t, void *pin, const void **dev)
+{
+  return matrix_as(d, t, d->wtype, pin, dev);
 }
 
 uint64_t hy4_dfly_bytes(const Hy4Forward *f)
@@ -183,6 +185,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
     return hy4_dfly_free(f), osmos_fail(err, "DFly2: missing hidden_correction or logit_correction");
   d->lc = lcg != NULL;
   d->sample_from_anchor = d->lc;
+  d->corr_type = d->q8 ? (d->lc ? QTYPE_Q4_0 : QTYPE_Q8_0) : QTYPE_BF16;
   const GgufTensor *eg1_raw = gguf_tensor(d->st, DFLY_PREFIX "mtp_fusion.gate1");
   const GgufTensor *eg2_raw = gguf_tensor(d->st, DFLY_PREFIX "mtp_fusion.gate2");
   if ((eg1_raw != NULL) != (eg2_raw != NULL))
@@ -323,10 +326,12 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
       free(w), free(gv);
     }
   }
+  d->corr_split = ok && d->q8 && d->lc && (D % QTYPE_Q4_0_VALUES == 0) && (d->corr_ff % QTYPE_Q4_0_VALUES == 0) &&
+                  (d->lc_rank % QTYPE_Q4_0_VALUES == 0);
   ok = ok && ((small(&d->bufs, d->st, en, &d->enorm) && small(&d->bufs, d->st, hn, &d->hnorm) &&
                small(&d->bufs, d->st, fnm, &d->final_norm) && small(&d->bufs, d->st, chn, &d->hidden_norm) &&
-               small(&d->bufs, d->st, cen, &d->embed_norm) && matrix(d, cd, pin, &d->corr_down) &&
-               (!d->lc || matrix(d, lco, pin, &d->lc_out)) &&
+               small(&d->bufs, d->st, cen, &d->embed_norm) && matrix_as(d, cd, d->corr_type, pin, &d->corr_down) &&
+               (!d->lc || matrix_as(d, lco, d->corr_type, pin, &d->lc_out)) &&
                (!ss_raw || small_finite(&d->bufs, d->st, ss_raw, &d->slot_scale))) ||
               fail_dfly(f, err, "DFly2: its shared tensors not read into GPU memory"));
   if (ok && d->lc)
@@ -355,16 +360,50 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
     }
   }
   if (ok)
-  { /* concatenate corr_gate and corr_up for one mv_joint launch per draft chain step */
-    if (d->q8)
+  { /* DFly2.1 q8: split corr_gate/corr_up into W_z (precomputed once over all rows) + W_e (in-loop) in Q4_0;
+       else concatenate corr_gate and corr_up for one mv_joint / mv_gate_up_swiglu launch per draft step */
+    if (d->corr_split)
+    {
+      float *xg = tensor_f32(d->st, cg, &(uint64_t){0}), *xu = tensor_f32(d->st, cu, &(uint64_t){0});
+      float *half = xg && xu ? malloc((uint64_t)d->corr_ff * D * F) : NULL;
+      bool split_ok = half != NULL;
+      if (split_ok)
+      {
+        for (uint64_t r = 0; r < d->corr_ff; r++)
+          memcpy(half + r * D, xg + r * 2 * D, (size_t)D * F);
+        split_ok = gpu_q4_up(&d->bufs, half, d->corr_ff, D, &d->corr_zg);
+      }
+      if (split_ok)
+      {
+        for (uint64_t r = 0; r < d->corr_ff; r++)
+          memcpy(half + r * D, xg + r * 2 * D + D, (size_t)D * F);
+        split_ok = gpu_q4_up(&d->bufs, half, d->corr_ff, D, &d->corr_eg);
+      }
+      if (split_ok)
+      {
+        for (uint64_t r = 0; r < d->corr_ff; r++)
+          memcpy(half + r * D, xu + r * 2 * D, (size_t)D * F);
+        split_ok = gpu_q4_up(&d->bufs, half, d->corr_ff, D, &d->corr_zu);
+      }
+      if (split_ok)
+      {
+        for (uint64_t r = 0; r < d->corr_ff; r++)
+          memcpy(half + r * D, xu + r * 2 * D + D, (size_t)D * F);
+        split_ok = gpu_q4_up(&d->bufs, half, d->corr_ff, D, &d->corr_eu);
+      }
+      ok = split_ok || fail_dfly(f, err, "DFly2: split corr_gu Q4_0 not made");
+      free(half), free(xg), free(xu);
+    }
+    else if (d->q8)
     {
       const uint64_t one = (uint64_t)d->corr_ff * 2 * D;
       float *xg = tensor_f32(d->st, cg, &(uint64_t){0}), *xu = tensor_f32(d->st, cu, &(uint64_t){0});
       float *both = xg && xu ? malloc(2 * one * F) : NULL;
       if (both)
         memcpy(both, xg, one * F), memcpy(both + one, xu, one * F);
-      ok = (both && gpu_q8_up(&d->bufs, both, 2ull * d->corr_ff, 2 * D, &d->corr_gu)) ||
-           fail_dfly(f, err, "DFly2: corr_gu Q8_0 not made");
+      ok = (both && (d->corr_type == QTYPE_Q4_0 ? gpu_q4_up(&d->bufs, both, 2ull * d->corr_ff, 2 * D, &d->corr_gu)
+                                                : gpu_q8_up(&d->bufs, both, 2ull * d->corr_ff, 2 * D, &d->corr_gu))) ||
+           fail_dfly(f, err, "DFly2: corr_gu quant not made");
       free(both), free(xg), free(xu);
     }
     else
@@ -404,6 +443,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   if (ffm > wide)
     wide = ffm;
   const uint64_t X16 = (R + MM_TILE - 1) / MM_TILE * MM_TILE;
+  const bool lc_fused_cap = d->lc && d->conf_w && q4x_df_markov_takes(d->corr_type, d->lc_rank, HY4_DRAFT_LANES);
   const GpuArenaSlice slices[] = {
       {(void **)&d->sel, R * d->cap * 4},
       {(void **)&d->n_sel, R * 4},
@@ -428,8 +468,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
       {(void **)&d->c, d->lc ? 0 : N * D * F},
       {(void **)&d->lc_low, d->lc ? N * d->lc_rank * F : 0},
       {(void **)&d->logits, (d->lc ? R : N) * V * F},
-      {(void **)&d->lc_delta, d->lc ? N * V * F : 0},
-      {(void **)&d->prob_soft, d->conf_w ? N * F : 0},
+      {(void **)&d->lc_delta, d->lc && !lc_fused_cap ? N * V * F : 0},
       {(void **)&d->x16, X16 * wide * 2},
       {(void **)&d->pick_scr,
        d->lc && d->conf_w && q4x_df_markov_scratch((uint32_t)N) > hy4_dfly_pick_scratch((uint32_t)N)

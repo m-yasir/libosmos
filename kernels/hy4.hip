@@ -2513,26 +2513,27 @@ extern "C" bool hy4_gate_mul_x16(const float* in, const float* gate, uint32_t co
 
 // DFly2's draft block: each draft row's groups - the target layer's picks for the last accepted token (its
 // snapshot: snap_n groups ascending, the last the token's own) and every group after that one through the row's own
-// position (the block's rows, written at anchor ..): a thread a row
-__device__ inline void dfly_sel_body(const int32_t* snap, const int32_t* snap_n, int32_t anchor, uint32_t pool,
-                                     uint32_t rows, uint32_t cap, int32_t* sel, int32_t* n_sel) {
-  const uint32_t j = threadIdx.x;
-  if (j >= rows) return;
+// position (the block's rows, written at anchor ..): one block per (row, lane), 128 threads coalesced copy.
+constexpr uint32_t kDflySelThreads = 128;
+__device__ inline void dfly_sel_row(const int32_t* snap, const int32_t* snap_n, int32_t anchor, uint32_t pool,
+                                    uint32_t j, uint32_t cap, int32_t* sel, int32_t* n_sel) {
   int32_t n = *snap_n;
   if (n < 0) n = 0;
   if ((uint32_t) n > cap) n = (int32_t) cap;
   const int32_t own = (anchor - 1) / (int32_t) pool, last = (anchor + (int32_t) j) / (int32_t) pool;
   int32_t* out = sel + (uint64_t) j * cap;
-  for (int32_t i = 0; i < n; i++) out[i] = snap[i];
-  int32_t k = n;
-  for (int32_t g = own + 1; g <= last && (uint32_t) k < cap; g++) out[k++] = g;
-  n_sel[j] = k;
+  for (int32_t i = (int32_t) threadIdx.x; i < n; i += (int32_t) kDflySelThreads) out[i] = snap[i];
+  if (threadIdx.x == 0) {
+    int32_t k = n;
+    for (int32_t g = own + 1; g <= last && (uint32_t) k < cap; g++) out[k++] = g;
+    n_sel[j] = k;
+  }
 }
 
-__global__ __launch_bounds__(64) void dfly_sel_kernel(const int32_t* snap, const int32_t* snap_n, int32_t anchor,
-                                                      uint32_t pool, uint32_t rows, uint32_t cap, int32_t* sel,
-                                                      int32_t* n_sel) {
-  dfly_sel_body(snap, snap_n, anchor, pool, rows, cap, sel, n_sel);
+__global__ __launch_bounds__(kDflySelThreads) void dfly_sel_kernel(const int32_t* snap, const int32_t* snap_n,
+                                                                   int32_t anchor, uint32_t pool, uint32_t cap,
+                                                                   int32_t* sel, int32_t* n_sel) {
+  dfly_sel_row(snap, snap_n, anchor, pool, blockIdx.x, cap, sel, n_sel);
 }
 
 static bool dfly_sel_cap_ok(uint32_t pool, uint32_t top, uint32_t rows, uint32_t cap) {
@@ -2546,16 +2547,16 @@ extern "C" bool hy4_dfly_sel(const int32_t* snap, const int32_t* snap_n, int32_t
   if (!snap || !snap_n || anchor < 1 || (uint64_t) anchor + rows > (uint64_t) INT32_MAX ||
       !dfly_sel_cap_ok(pool, top, rows, cap) || !sel || !n_sel)
     return false;
-  dfly_sel_kernel<<<1, 64, 0, st(stream)>>>(snap, snap_n, anchor, pool, rows, cap, sel, n_sel);
+  dfly_sel_kernel<<<rows, kDflySelThreads, 0, st(stream)>>>(snap, snap_n, anchor, pool, cap, sel, n_sel);
   return ok();
 }
 
 struct DflySelBatch {
   Hy4DflySelRun r[HY4_RUNS_MAX];
 };
-__global__ __launch_bounds__(64) void dfly_sel_runs_kernel(DflySelBatch b, uint32_t pool, uint32_t rows, uint32_t cap) {
-  const Hy4DflySelRun& run = b.r[blockIdx.x];
-  dfly_sel_body(run.snap, run.snap_n, run.anchor, pool, rows, cap, run.sel, run.n_sel);
+__global__ __launch_bounds__(kDflySelThreads) void dfly_sel_runs_kernel(DflySelBatch b, uint32_t pool, uint32_t cap) {
+  const Hy4DflySelRun& run = b.r[blockIdx.y];
+  dfly_sel_row(run.snap, run.snap_n, run.anchor, pool, blockIdx.x, cap, run.sel, run.n_sel);
 }
 
 extern "C" bool hy4_dfly_sel_runs(const Hy4DflySelRun* runs, uint32_t n_runs, uint32_t pool, uint32_t top,
@@ -2573,7 +2574,7 @@ extern "C" bool hy4_dfly_sel_runs(const Hy4DflySelRun* runs, uint32_t n_runs, ui
     const uint32_t c = n_runs - a < HY4_RUNS_MAX ? n_runs - a : HY4_RUNS_MAX;
     DflySelBatch b{};
     for (uint32_t i = 0; i < c; i++) b.r[i] = runs[a + i];
-    dfly_sel_runs_kernel<<<c, 64, 0, ss>>>(b, pool, rows, cap);
+    dfly_sel_runs_kernel<<<dim3(rows, c), kDflySelThreads, 0, ss>>>(b, pool, cap);
     if (!ok()) return false;
   }
   return true;

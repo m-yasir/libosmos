@@ -602,11 +602,15 @@ extern "C" bool attn_core_run_many(const AttnCore* c, const AttnStep* steps, uin
   if (d.block == ATTN_BLOCK_DRAFT && d.k_rows == ATTN_ROWS_F32)
     return attn_df::run_many(d, steps, n_steps, (hipStream_t) stream);
   if (d.block == ATTN_BLOCK_HEADS && is_mla(d)) {
-    bool all_decode = true;
+    bool all_decode = true, all_read = true;
     const float* sinks = steps[0].sink;
-    for (uint32_t i = 0; i < n_steps; i++)
+    for (uint32_t i = 0; i < n_steps; i++) {
       if (steps[i].read || steps[i].sink != sinks) all_decode = false;
+      if (!steps[i].read || steps[i].sink != sinks || steps[i].q16 || steps[i].out16) all_read = false;
+    }
     if (all_decode) return attn_hy4::run_many(d, steps, n_steps, c->part, (hipStream_t) stream);
+    if (all_read && attn_hy4::mm_ok(d.heads, d.dv, d.dk - d.dv))
+      return attn_hy4::run_read_many(d, steps, n_steps, (hipStream_t) stream);
   }
   if (d.block == ATTN_BLOCK_HEADS && is_latent(d)) {
     bool same_sink = true;

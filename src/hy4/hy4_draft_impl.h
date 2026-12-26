@@ -23,10 +23,12 @@ struct Hy4Dfly
   bool sample_from_anchor; /* true for DFly2.1: block has R = most rows, draft k sampled from slot k (0..most-1) */
   bool fuse012;            /* true when mtp_fusion has gate1/gate2: fuse anchor into slots 0, 1, 2 */
   bool conf_with_lc;       /* confidence_head input is [z; lc_low] (D + lc_rank), else z (D) */
+  bool corr_split;         /* DFly2.1 q8: corr_gate/corr_up split into W_z (precomputed once) + W_e (in-loop) */
   uint32_t max_drafts;     /* maximum drafts per pass (5 for DFly2, 7 for DFly2.1) */
   uint32_t max_rows;       /* maximum block rows per lane (6 for DFly2, 7 for DFly2.1) */
   uint32_t lc_rank;        /* logit_correction bottleneck rank (128 for DFly2.1, 0 for DFly2) */
-  uint32_t wtype;          /* layers' and correction's matrix type: QTYPE_Q8_0 or QTYPE_BF16 */
+  uint32_t wtype;          /* 5 layers' matrix type: QTYPE_Q8_0 or QTYPE_BF16 */
+  uint32_t corr_type;      /* correction matrix type: QTYPE_Q4_0 (DFly2.1 q8), QTYPE_Q8_0 (DFly2 q8), or QTYPE_BF16 */
   uint32_t ehtype;         /* fusion matrix type: QTYPE_Q8_0 / QTYPE_BF16 (fuse012) or QTYPE_Q8_0 / QTYPE_F32 (slot0) */
   void *head4;             /* q8: the drafts' head as Q4_0 (NULL: f->head8 or target's output) */
   void **dev;              /* the file's tensors on the GPU, by index (matrices alone) */
@@ -35,9 +37,10 @@ struct Hy4Dfly
   void *eh_own;   /* heap-lived storage for slot0 folded eh_proj (registered in d->bufs) */
   float *gate0, *gate1, *gate2; /* fuse012 per-slot gates (F32 [D], NULL for slot0) */
   float *enorm, *hnorm, *final_norm, *hidden_norm, *embed_norm;
-  void *corr_gu; /* [corr_gate; corr_up] concatenated for one mv_joint launch per draft step */
+  void *corr_gu; /* un-split [corr_gate; corr_up] concatenated for one mv_joint/swiglu launch */
+  void *corr_zg, *corr_zu, *corr_eg, *corr_eu; /* split W_z [corr_ff, D] + W_e [corr_ff, D] when corr_split */
   const void *corr_down;
-  const void *lc_out; /* DFly2.1 logit_correction.out_proj ([V, lc_rank] in wtype, NULL for DFly2) */
+  const void *lc_out; /* DFly2.1 logit_correction.out_proj ([V, lc_rank] in corr_type, NULL for DFly2) */
   float *slot_scale;  /* DFly2.1 logit_correction.slot_scale (F32 [max_drafts], optional) */
   float *conf_w;      /* DFly2.1 confidence_head.proj.weight (F32 [D + (conf_with_lc ? lc_rank : 0)], optional) */
   float conf_b;       /* DFly2.1 confidence_head.proj.bias */
@@ -46,7 +49,7 @@ struct Hy4Dfly
   uint8_t *scratch_own;
   int32_t *sel, *n_sel;
   float *h, *xn, *cat, *y, *qr, *qres, *q, *kva, *gt, *qa, *olat, *ao, *out, *ga, *up, *act, *z, *e, *c;
-  float *lc_low, *lc_delta, *prob_soft;
+  float *lc_low, *lc_delta;
   float *logits;
   void *x16, *pick_scr, *ev;
   /* Coherent mapped host/device controls (zero H2D/D2H copies per pass) */
