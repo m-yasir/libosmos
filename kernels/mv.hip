@@ -65,14 +65,14 @@ constexpr Wide kWideOpt_28 = {3, 28}, kWideOpt_32 = {3, 32};
 constexpr Wide kWideBf_16 = {4, 16}, kWideBf_28 = {2, 28}, kWideBf_32 = {2, 32};
 constexpr Wide kWideBfPrompt = {4, 32};
 constexpr uint32_t kBfPromptTokens = 64;
-#endif
-// F32's own; and at most kNarrow.r rows (the mixers' inject, the shared expert's gate) mv.h's narrow tile, a wave all
-// the rows of its own tokens. a tile's sums are its rows' and tokens' own: any of them the same bits
-constexpr Wide kWideF32 = {3, 12}, kNarrow = {4, 1};
 // a prompt's tokens (RDNA3): more rows a wave, so x (read whole for each block's rows) read fewer times - BF16 (Engram's
 // projection, 15360 x 1536) +22%, F32 (the routers, 512 x 3072, 256 x 4096) +14-20%; below the counts no gain
 constexpr Wide kWideF32Prompt = {4, 16};
 constexpr uint32_t kF32PromptTokens = 256;
+#endif
+// F32's own; and at most kNarrow.r rows (the mixers' inject, the shared expert's gate) mv.h's narrow tile, a wave all
+// the rows of its own tokens. a tile's sums are its rows' and tokens' own: any of them the same bits
+constexpr Wide kWideF32 = {3, 12}, kNarrow = {4, 1};
 constexpr bool use_wide16(uint32_t n_tok) { return (n_tok + 15) / 16 < (n_tok + 11) / 12; }
 constexpr int pick_wide_opt(uint32_t n_tok) {
   if (n_tok <= 12) return 12;
@@ -384,10 +384,10 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
     } else if constexpr (NT == 3 || NT == 4) {
       if (rows > cols && cols >= kWideCols) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT >= 5 && NT <= 7) {
-      if (cols >= kMidCols) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
+      if (cols >= 1024u) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
       return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT == 8) {
-      if (cols >= kWideCols) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
+      if (cols >= 1024u) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
       return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
     }
   }
@@ -408,12 +408,21 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
       if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, 1, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
     }
     if constexpr (T == quant::kF32) {
-      if constexpr (osmos_cuda)
-        if (n_tok >= 16u) return call_wide<T, 3, 16>(w, rows, cols, x, xs, n_tok, out, s);
-      if constexpr (!osmos_cuda)
-        if (n_tok >= kF32PromptTokens)
-          return call_wide<T, kWideF32Prompt.r, kWideF32Prompt.nw>(w, rows, cols, x, xs, n_tok, out, s);
+#if !defined(__CUDACC__)
+      if (n_tok >= kF32PromptTokens)
+        return call_wide<T, kWideF32Prompt.r, kWideF32Prompt.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      switch (pick_wide_hip32(n_tok)) {
+        case 32: return call_wide<T, 2, 32>(w, rows, cols, x, xs, n_tok, out, s);
+        case 28: return call_wide<T, 2, 28>(w, rows, cols, x, xs, n_tok, out, s);
+        case 24: return call_wide<T, 2, 24>(w, rows, cols, x, xs, n_tok, out, s);
+        case 20: return call_wide<T, 2, 20>(w, rows, cols, x, xs, n_tok, out, s);
+        case 16: return call_wide<T, 3, 16>(w, rows, cols, x, xs, n_tok, out, s);
+        default: return call_wide<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      }
+#else
+      if (n_tok >= 16u) return call_wide<T, 3, 16>(w, rows, cols, x, xs, n_tok, out, s);
       return call_wide<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
+#endif
     }
 #if defined(__CUDACC__)
     if constexpr (T == quant::kBF16) {
@@ -424,6 +433,8 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
     if constexpr (T == quant::kBF16) {
       if (n_tok <= 12u) return call_wide<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok <= 16u) return call_wide<T, kWideBf_16.r, kWideBf_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      if (n_tok <= 20u) return call_wide<T, kWideBf_20.r, kWideBf_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      if (n_tok <= 24u) return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok <= 28u) return call_wide<T, kWideBf_28.r, kWideBf_28.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok <= 32u) return call_wide<T, kWideBf_32.r, kWideBf_32.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok >= kBfPromptTokens)
@@ -439,7 +450,7 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
         case 24: return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
         case 20:
           if constexpr (T == quant::kFP8_128)
-            return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
+            return call_wide<T, kWideBf_20.r, kWideBf_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
           else
             return call_wide<T, kWideQ8_20.r, kWideQ8_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
         case 16:

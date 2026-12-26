@@ -783,6 +783,19 @@ bool launch_heads_out_x16_wide(const uint8_t* base, uint64_t head_bytes, uint32_
   return ok();
 }
 
+#if !defined(__CUDACC__)
+constexpr int pick_heads_wide_hip(uint32_t n_tok) {
+  if (n_tok <= 12) return 12;
+  if (n_tok <= 16) return 16;
+  if (n_tok <= 20) return 20;
+  if (n_tok <= 24) return 24;
+  if (n_tok <= 28) return 28;
+  if (n_tok <= 32) return 32;
+  const uint32_t p24 = (n_tok + 23u) / 24u, p28 = (n_tok + 27u) / 28u, p32 = (n_tok + 31u) / 32u;
+  if (p24 <= p28 && p24 <= p32) return 24;
+  return p28 <= p32 ? 28 : 32;
+}
+#else
 constexpr int pick_heads_wide(uint32_t n_tok) {
   if (n_tok <= 12) return 12;
   if (n_tok <= 16) return 16;
@@ -795,6 +808,7 @@ constexpr int pick_heads_wide(uint32_t n_tok) {
   if (n_tok <= 64) return 16;
   return (n_tok + 19) / 20 < (n_tok + 15) / 16 ? 20 : 16;
 }
+#endif
 
 template <int NT>
 bool launch_heads_q(const uint8_t* base, uint64_t head_bytes, uint32_t heads, uint32_t rows, uint32_t cols,
@@ -1825,7 +1839,7 @@ extern "C" bool hy4_rms_hc_post_dot_r(float* h, const float* x, const float* add
   const uint32_t len = (uint32_t) len64, seg = len / kHcParts;
   if ((uint64_t) next_rows * seg * 4 + (uint64_t) (next_rows + 1) * kThreads * 4 > 48 * 1024) return false;
   const hipStream_t s = st(stream);
-  constexpr uint32_t kFusedMaxTok = osmos_cuda ? 8u : 32u;
+  constexpr uint32_t kFusedMaxTok = osmos_cuda ? 8u : 2u;
   const bool fuse = n_tok <= kFusedMaxTok &&
                     (uint64_t) next_rows * seg * 4 + (uint64_t) (next_rows + 2) * kThreads * 4 <= 48 * 1024;
   if (fuse) {
@@ -1990,12 +2004,23 @@ extern "C" bool hy4_mla_q(const float* q, const void* k_b, uint32_t heads, uint3
   const uint64_t hb = (uint64_t) latent * nope / kQ8Block * kQ8Bytes;
   const uint8_t* kb = (const uint8_t*) k_b;
   if (n_tok > MV_MAX_TOKENS) {
+#if !defined(__CUDACC__)
+    switch (pick_heads_wide_hip(n_tok)) {
+      case 32: return launch_heads_q_wide<3, 32>(kb, hb, heads, latent, nope, q, qk, xs, n_tok, qa, row, ys, rope_dim, freqs, pos, s);
+      case 28: return launch_heads_q_wide<3, 28>(kb, hb, heads, latent, nope, q, qk, xs, n_tok, qa, row, ys, rope_dim, freqs, pos, s);
+      case 24: return launch_heads_q_wide<3, 24>(kb, hb, heads, latent, nope, q, qk, xs, n_tok, qa, row, ys, rope_dim, freqs, pos, s);
+      case 20: return launch_heads_q_wide<5, 20>(kb, hb, heads, latent, nope, q, qk, xs, n_tok, qa, row, ys, rope_dim, freqs, pos, s);
+      case 16: return launch_heads_q_wide<4, 16>(kb, hb, heads, latent, nope, q, qk, xs, n_tok, qa, row, ys, rope_dim, freqs, pos, s);
+      default: return launch_heads_q_wide<3, 12>(kb, hb, heads, latent, nope, q, qk, xs, n_tok, qa, row, ys, rope_dim, freqs, pos, s);
+    }
+#else
     switch (pick_heads_wide(n_tok)) {
       case 24: return launch_heads_q_wide<3, 24>(kb, hb, heads, latent, nope, q, qk, xs, n_tok, qa, row, ys, rope_dim, freqs, pos, s);
       case 20: return launch_heads_q_wide<5, 20>(kb, hb, heads, latent, nope, q, qk, xs, n_tok, qa, row, ys, rope_dim, freqs, pos, s);
       case 16: return launch_heads_q_wide<4, 16>(kb, hb, heads, latent, nope, q, qk, xs, n_tok, qa, row, ys, rope_dim, freqs, pos, s);
       default: return launch_heads_q_wide<3, 12>(kb, hb, heads, latent, nope, q, qk, xs, n_tok, qa, row, ys, rope_dim, freqs, pos, s);
     }
+#endif
   }
   switch (n_tok) {
     case 1: return launch_heads_q<1>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
@@ -2004,19 +2029,19 @@ extern "C" bool hy4_mla_q(const float* q, const void* k_b, uint32_t heads, uint3
     case 4: return launch_heads_q<4>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
     case 5:
       if constexpr (!osmos_cuda)
-        return launch_heads_q_wide<2, 5>(kb, hb, heads, latent, nope, q, qk, xs, 5, qa, row, ys, rope_dim, freqs, pos, s);
+        return launch_heads_q_wide<4, 5>(kb, hb, heads, latent, nope, q, qk, xs, 5, qa, row, ys, rope_dim, freqs, pos, s);
       return launch_heads_q<5>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
     case 6:
       if constexpr (!osmos_cuda)
-        return launch_heads_q_wide<2, 6>(kb, hb, heads, latent, nope, q, qk, xs, 6, qa, row, ys, rope_dim, freqs, pos, s);
+        return launch_heads_q_wide<4, 6>(kb, hb, heads, latent, nope, q, qk, xs, 6, qa, row, ys, rope_dim, freqs, pos, s);
       return launch_heads_q<6>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
     case 7:
       if constexpr (!osmos_cuda)
-        return launch_heads_q_wide<2, 7>(kb, hb, heads, latent, nope, q, qk, xs, 7, qa, row, ys, rope_dim, freqs, pos, s);
+        return launch_heads_q_wide<4, 7>(kb, hb, heads, latent, nope, q, qk, xs, 7, qa, row, ys, rope_dim, freqs, pos, s);
       return launch_heads_q<7>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
     case 8:
       if constexpr (!osmos_cuda)
-        return launch_heads_q_wide<2, 8>(kb, hb, heads, latent, nope, q, qk, xs, 8, qa, row, ys, rope_dim, freqs, pos, s);
+        return launch_heads_q_wide<4, 8>(kb, hb, heads, latent, nope, q, qk, xs, 8, qa, row, ys, rope_dim, freqs, pos, s);
       return launch_heads_q<8>(kb, hb, heads, latent, nope, q, qk, xs, qa, row, ys, rope_dim, freqs, pos, s);
     default: return false;
   }
@@ -2033,18 +2058,23 @@ extern "C" bool hy4_mla_out(const float* o_lat, const void* v_b, const float* ga
   const uint64_t hb = (uint64_t) v_dim * latent / kQ8Block * kQ8Bytes;
   const uint8_t* vb = (const uint8_t*) v_b;
   if (n_tok > MV_MAX_TOKENS) {
-    if constexpr (!osmos_cuda) {
-      if (n_tok <= 12u) return launch_heads_out_wide<3, 12>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
-      if (n_tok <= 16u) return launch_heads_out_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
-      if (n_tok <= 24u) return launch_heads_out_wide<3, 24>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
-      if (n_tok <= 32u) return launch_heads_out_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
+#if !defined(__CUDACC__)
+    switch (pick_heads_wide_hip(n_tok)) {
+      case 32: return launch_heads_out_wide<3, 32>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
+      case 28: return launch_heads_out_wide<3, 28>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
+      case 24: return launch_heads_out_wide<3, 24>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
+      case 20: return launch_heads_out_wide<5, 20>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
+      case 16: return launch_heads_out_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
+      default: return launch_heads_out_wide<3, 12>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
     }
+#else
     switch (pick_heads_wide(n_tok)) {
       case 24: return launch_heads_out_wide<3, 24>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
       case 20: return launch_heads_out_wide<5, 20>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
       case 16: return launch_heads_out_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
       default: return launch_heads_out_wide<3, 12>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, out, gate, v_dim, ys, s);
     }
+#endif
   }
   switch (n_tok) {
     case 1: return launch_heads_out<1>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
@@ -2053,19 +2083,19 @@ extern "C" bool hy4_mla_out(const float* o_lat, const void* v_b, const float* ga
     case 4: return launch_heads_out<4>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
     case 5:
       if constexpr (!osmos_cuda)
-        return launch_heads_out_wide<2, 5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 5, out, gate, v_dim, ys, s);
+        return launch_heads_out_wide<4, 5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 5, out, gate, v_dim, ys, s);
       return launch_heads_out<5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
     case 6:
       if constexpr (!osmos_cuda)
-        return launch_heads_out_wide<2, 6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 6, out, gate, v_dim, ys, s);
+        return launch_heads_out_wide<4, 6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 6, out, gate, v_dim, ys, s);
       return launch_heads_out<6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
     case 7:
       if constexpr (!osmos_cuda)
-        return launch_heads_out_wide<2, 7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 7, out, gate, v_dim, ys, s);
+        return launch_heads_out_wide<4, 7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 7, out, gate, v_dim, ys, s);
       return launch_heads_out<7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
     case 8:
       if constexpr (!osmos_cuda)
-        return launch_heads_out_wide<2, 8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 8, out, gate, v_dim, ys, s);
+        return launch_heads_out_wide<4, 8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 8, out, gate, v_dim, ys, s);
       return launch_heads_out<8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, out, gate, v_dim, ys, s);
     default: return false;
   }
@@ -2084,18 +2114,23 @@ extern "C" bool hy4_mla_out_x16(const float* o_lat, const void* v_b, const float
   const uint8_t* vb = (const uint8_t*) v_b;
   _Float16* x16p = (_Float16*) x16;
   if (n_tok > MV_MAX_TOKENS) {
-    if constexpr (!osmos_cuda) {
-      if (n_tok <= 12u) return launch_heads_out_x16_wide<3, 12>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
-      if (n_tok <= 16u) return launch_heads_out_x16_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
-      if (n_tok <= 24u) return launch_heads_out_x16_wide<3, 24>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
-      if (n_tok <= 32u) return launch_heads_out_x16_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
+#if !defined(__CUDACC__)
+    switch (pick_heads_wide_hip(n_tok)) {
+      case 32: return launch_heads_out_x16_wide<3, 32>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
+      case 28: return launch_heads_out_x16_wide<3, 28>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
+      case 24: return launch_heads_out_x16_wide<3, 24>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
+      case 20: return launch_heads_out_x16_wide<5, 20>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
+      case 16: return launch_heads_out_x16_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
+      default: return launch_heads_out_x16_wide<3, 12>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
     }
+#else
     switch (pick_heads_wide(n_tok)) {
       case 24: return launch_heads_out_x16_wide<3, 24>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
       case 20: return launch_heads_out_x16_wide<5, 20>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
       case 16: return launch_heads_out_x16_wide<4, 16>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
       default: return launch_heads_out_x16_wide<3, 12>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, n_tok, x16p, gate, v_dim, ys, overflow, s);
     }
+#endif
   }
   switch (n_tok) {
     case 1: return launch_heads_out_x16<1>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
@@ -2104,19 +2139,19 @@ extern "C" bool hy4_mla_out_x16(const float* o_lat, const void* v_b, const float
     case 4: return launch_heads_out_x16<4>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
     case 5:
       if constexpr (!osmos_cuda)
-        return launch_heads_out_x16_wide<2, 5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 5, x16p, gate, v_dim, ys, overflow, s);
+        return launch_heads_out_x16_wide<4, 5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 5, x16p, gate, v_dim, ys, overflow, s);
       return launch_heads_out_x16<5>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
     case 6:
       if constexpr (!osmos_cuda)
-        return launch_heads_out_x16_wide<2, 6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 6, x16p, gate, v_dim, ys, overflow, s);
+        return launch_heads_out_x16_wide<4, 6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 6, x16p, gate, v_dim, ys, overflow, s);
       return launch_heads_out_x16<6>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
     case 7:
       if constexpr (!osmos_cuda)
-        return launch_heads_out_x16_wide<2, 7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 7, x16p, gate, v_dim, ys, overflow, s);
+        return launch_heads_out_x16_wide<4, 7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 7, x16p, gate, v_dim, ys, overflow, s);
       return launch_heads_out_x16<7>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
     case 8:
       if constexpr (!osmos_cuda)
-        return launch_heads_out_x16_wide<2, 8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 8, x16p, gate, v_dim, ys, overflow, s);
+        return launch_heads_out_x16_wide<4, 8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, 8, x16p, gate, v_dim, ys, overflow, s);
       return launch_heads_out_x16<8>(vb, hb, heads, v_dim, latent, o_lat, latent, xs, x16p, gate, v_dim, ys, overflow, s);
     default: return false;
   }

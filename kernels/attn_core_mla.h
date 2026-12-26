@@ -963,7 +963,7 @@ struct MlaBatch {
   MlaTok t[N];
 };
 
-template <uint32_t N, uint32_t ROW_MAX, uint32_t WAVES, uint32_t HPW = 1>
+template <uint32_t N, uint32_t ROW_MAX, uint32_t WAVES, uint32_t HPW = 1, bool WaveQ8 = false>
 __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> b, uint32_t slots, uint32_t page_shift,
                                                                     bool q8, uint32_t heads, uint32_t latent,
                                                                     uint32_t rope_dim, uint32_t window, uint32_t pool,
@@ -1020,30 +1020,41 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
   const uint32_t lb = latent / 32, r4 = rope_dim / 4;
   constexpr uint32_t kQ8Tot = kTileKeys * (HY4_MLA_MAX_LATENT / 32) * 8;
   constexpr uint32_t kQ8It = (kQ8Tot + kT - 1) / kT;
-  uint32_t pq[kQ8It];
-  _Float16 pd[kQ8It];
+  constexpr bool kWaveQ8 = !osmos_cuda && WaveQ8 && WAVES >= kTileKeys;
+  uint32_t pq[kWaveQ8 ? 1 : kQ8It];
+  _Float16 pd[kWaveQ8 ? 1 : kQ8It];
   float4 pr;
+#if !defined(__CUDACC__)
+  MlaQ8Wave wq;
+#endif
   auto fetch_q8 = [&](uint32_t kt, uint32_t nt) {
     const uint32_t kbase = kt - k0;
+    if constexpr (kWaveQ8) {
+#if !defined(__CUDACC__)
+      if (wave < nt) mla_load_q8_wave(tk.cache + (uint64_t) srows[kbase + wave] * rb, lane, wq);
+#endif
+      return;
+    } else {
 #pragma unroll
-    for (uint32_t it = 0; it < kQ8It; it++) {
-      const uint32_t i = threadIdx.x + it * kT;
-      if (i < nt * lb * 8) {
-        const uint32_t kk = i / (lb * 8), bl = (i / 8) % lb, c = i % 8;
-        const uint8_t* blk = tk.cache + (uint64_t) srows[kbase + kk] * rb + (uint64_t) bl * 34;
-        if constexpr (!osmos_cuda) {
-          __builtin_memcpy(&pd[it], blk, sizeof pd[it]);
-          __builtin_memcpy(&pq[it], blk + 2 + 4 * c, sizeof pq[it]);
-        } else {
-          pd[it] = *(const _Float16*) blk;
-          const uint16_t* w = (const uint16_t*) (blk + 2 + 4 * c);
-          pq[it] = (uint32_t) w[0] | ((uint32_t) w[1] << 16);
+      for (uint32_t it = 0; it < kQ8It; it++) {
+        const uint32_t i = threadIdx.x + it * kT;
+        if (i < nt * lb * 8) {
+          const uint32_t kk = i / (lb * 8), bl = (i / 8) % lb, c = i % 8;
+          const uint8_t* blk = tk.cache + (uint64_t) srows[kbase + kk] * rb + (uint64_t) bl * 34;
+          if constexpr (!osmos_cuda) {
+            __builtin_memcpy(&pd[it], blk, sizeof pd[it]);
+            __builtin_memcpy(&pq[it], blk + 2 + 4 * c, sizeof pq[it]);
+          } else {
+            pd[it] = *(const _Float16*) blk;
+            const uint16_t* w = (const uint16_t*) (blk + 2 + 4 * c);
+            pq[it] = (uint32_t) w[0] | ((uint32_t) w[1] << 16);
+          }
         }
       }
-    }
-    if (threadIdx.x < nt * r4) {
-      const uint32_t kk = threadIdx.x / r4, d = threadIdx.x % r4;
-      pr = *(const float4*) (tk.cache + (uint64_t) srows[kbase + kk] * rb + (uint64_t) lb * 34 + 16 * d);
+      if (threadIdx.x < nt * r4) {
+        const uint32_t kk = threadIdx.x / r4, d = threadIdx.x % r4;
+        pr = *(const float4*) (tk.cache + (uint64_t) srows[kbase + kk] * rb + (uint64_t) lb * 34 + 16 * d);
+      }
     }
   };
   if (q8) fetch_q8(k0, nsplit < kTileKeys ? nsplit : kTileKeys);
@@ -1057,6 +1068,20 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
         const uint32_t kk = i / row4, d = i % row4;
         *(float4*) &tile[kk][4 * d] = *(const float4*) (tk.cache + (uint64_t) srows[kbase + kk] * rb + 16 * d);
       }
+    } else if constexpr (kWaveQ8) {
+#if !defined(__CUDACC__)
+      if (wave < nt) {
+        const uint32_t bl = lane >> 1, half = lane & 1u, d0 = bl * 32u + half * 16u;
+        const float dd = (float) __ushort_as_half(wq.d);
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+          const uint32_t w = wq.cq[c];
+          *(float4*) &tile[wave][d0 + 4 * c] = make_float4(
+              dd * (int8_t) w, dd * (int8_t) (w >> 8), dd * (int8_t) (w >> 16), dd * (int8_t) (w >> 24));
+        }
+        if (lane < 16u) *(float4*) &tile[wave][512u + 4u * lane] = wq.rp;
+      }
+#endif
     } else {
 #pragma unroll
       for (uint32_t it = 0; it < kQ8It; it++) {
@@ -1299,10 +1324,15 @@ inline bool launch_many_n(const MlaTok* toks, uint32_t nt, uint32_t splits, uint
   float2* part_ml = (float2*) (scratch + (uint64_t) nt * heads * splits * latent);
   const bool narrow = latent + rope_dim <= kMlaRow;
   if constexpr (!osmos_cuda) {
-    if (narrow && heads >= 16)
-      mla_split_many_kernel<N, kMlaRow, 8, 2><<<dim3(splits, (heads + 15) / 16, nt), 256, 0, s>>>(
-          b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
-    else if (narrow)
+    const bool wq8 = q8 && latent == 512u && rope_dim == 64u;
+    if (narrow && heads >= 16) {
+      if (wq8)
+        mla_split_many_kernel<N, kMlaRow, 8, 2, true><<<dim3(splits, (heads + 15) / 16, nt), 256, 0, s>>>(
+            b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
+      else
+        mla_split_many_kernel<N, kMlaRow, 8, 2, false><<<dim3(splits, (heads + 15) / 16, nt), 256, 0, s>>>(
+            b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
+    } else if (narrow)
       mla_split_many_kernel<N, kMlaRow, 8, 1><<<dim3(splits, (heads + 7) / 8, nt), 256, 0, s>>>(
           b, slots, page_shift, q8, heads, latent, rope_dim, window, pool, scale, splits, part_o, part_ml);
     else

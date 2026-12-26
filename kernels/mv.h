@@ -1189,20 +1189,17 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
       } else if constexpr (T == quant::kFP8_128) {
 #pragma unroll
         for (int q = 0; q < R; q++) {
-          const float d = __uint_as_float(fd[q]);
           const uint32_t w0 = (uint32_t) qq[q], w1 = (uint32_t) (qq[q] >> 32);
-          if constexpr (osmos_cuda) {
-            float f0, f1;
-            rnd::e4m3x2_to_f32((uint16_t) w0, f0, f1), v[q][0] = quant::mul(d, f0), v[q][1] = quant::mul(d, f1);
-            rnd::e4m3x2_to_f32((uint16_t) (w0 >> 16), f0, f1), v[q][2] = quant::mul(d, f0), v[q][3] = quant::mul(d, f1);
-            rnd::e4m3x2_to_f32((uint16_t) w1, f0, f1), v[q][4] = quant::mul(d, f0), v[q][5] = quant::mul(d, f1);
-            rnd::e4m3x2_to_f32((uint16_t) (w1 >> 16), f0, f1), v[q][6] = quant::mul(d, f0), v[q][7] = quant::mul(d, f1);
-          } else {
-#pragma unroll
-            for (int j = 0; j < 4; j++) v[q][j] = quant::mul(d, rnd::e4m3_value((w0 >> (8 * j)) & 0xFFu));
-#pragma unroll
-            for (int j = 0; j < 4; j++) v[q][4 + j] = quant::mul(d, rnd::e4m3_value((w1 >> (8 * j)) & 0xFFu));
-          }
+#if defined(__CUDACC__)
+          const float d = __uint_as_float(fd[q]);
+          float f0, f1;
+          rnd::e4m3x2_to_f32((uint16_t) w0, f0, f1), v[q][0] = quant::mul(d, f0), v[q][1] = quant::mul(d, f1);
+          rnd::e4m3x2_to_f32((uint16_t) (w0 >> 16), f0, f1), v[q][2] = quant::mul(d, f0), v[q][3] = quant::mul(d, f1);
+          rnd::e4m3x2_to_f32((uint16_t) w1, f0, f1), v[q][4] = quant::mul(d, f0), v[q][5] = quant::mul(d, f1);
+          rnd::e4m3x2_to_f32((uint16_t) (w1 >> 16), f0, f1), v[q][6] = quant::mul(d, f0), v[q][7] = quant::mul(d, f1);
+#else
+          quant::fp8_128_decode_hip(fd[q], w0, w1, v[q]);
+#endif
         }
       } else if constexpr (T == quant::kBF16) {
 #pragma unroll

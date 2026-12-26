@@ -712,6 +712,32 @@ template <> __device__ inline void decode<kMXFP8>(const uint8_t* b, int k, float
 
 // FP8_128 (id 60): 128 values, 4-byte F32 scale then 128 E4M3FN codes (132 bytes, 4-byte aligned): lossless 1x128
 // block-scaled FP8 matching PyTorch float8_e4m3fn * float32 weight_scale_inv
+#if !defined(__CUDACC__)
+// Exact branchless E4M3FN -> f16*2^-8 -> v_pk_mul_f16(*256) -> F32 * d SWAR decode on HIP:
+// every finite E4M3 code (normal, subnormal, +-0) shifted 7 into an f16 is exact value * 2^-8; NaN codes (0x7F/0xFF)
+// set bit 14 (0x7F80/0xFF80 = f16 qNaN); one packed f16 multiply by 256.0h produces exact e4m3_value(c) in f16 for
+// all 256 codes (0-ULP verified), then __half2float * d matches d * rnd::e4m3_value(c) bit-for-bit with zero branches.
+__device__ inline void fp8_128_decode_hip(uint32_t du, uint32_t q0, uint32_t q1, float* v) {
+  typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+  const h2v s256 = {(_Float16) 256.0f, (_Float16) 256.0f};
+  const float d = __uint_as_float(du);
+#pragma unroll
+  for (int w = 0; w < 2; w++) {
+    const uint32_t q = w ? q1 : q0;
+#pragma unroll
+    for (int p = 0; p < 2; p++) {
+      const uint32_t u = osmos_perm(0, q, p ? 0x0C030C02u : 0x0C010C00u);
+      const uint32_t mag = u & 0x007F007Fu;
+      const uint32_t nan = (mag + 0x00010001u) & 0x00800080u;
+      const uint32_t hp = ((u << 8) & 0x80008000u) | ((mag | nan) << 7);
+      const h2v h2 = __builtin_bit_cast(h2v, hp) * s256;
+      v[4 * w + 2 * p] = mul(d, (float) h2[0]);
+      v[4 * w + 2 * p + 1] = mul(d, (float) h2[1]);
+    }
+  }
+}
+#endif
+
 template <> __device__ inline void decode<kFP8_128>(const uint8_t* b, int k, float* v) {
 #if defined(__CUDACC__)
   const float d = __uint_as_float(__ldg((const uint32_t*) b));
@@ -723,13 +749,9 @@ template <> __device__ inline void decode<kFP8_128>(const uint8_t* b, int k, flo
   rnd::e4m3x2_to_f32((uint16_t) q1, f0, f1), v[4] = mul(d, f0), v[5] = mul(d, f1);
   rnd::e4m3x2_to_f32((uint16_t) (q1 >> 16), f0, f1), v[6] = mul(d, f0), v[7] = mul(d, f1);
 #else
-  const float d = __uint_as_float(*(const uint32_t*) b);
+  const uint32_t du = *(const uint32_t*) b;
   const uint64_t q = ld64_u(b + 4 + k * kChunk);
-  const uint32_t q0 = (uint32_t) q, q1 = (uint32_t) (q >> 32);
-#pragma unroll
-  for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((q0 >> (8 * j)) & 0xFFu));
-#pragma unroll
-  for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((q1 >> (8 * j)) & 0xFFu));
+  fp8_128_decode_hip(du, (uint32_t) q, (uint32_t) (q >> 32), v);
 #endif
 }
 
