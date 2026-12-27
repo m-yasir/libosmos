@@ -1,13 +1,15 @@
 # Changelog
 
-## [0.38.3]: Hy4.1-Flash Concurrency & DFly2.1 Drafter Engine (`+8.3%` S=1 Drafted, `+7.1%` S=8 Clean, `-406 MB` VRAM)
+## [0.38.3]: Hy4.1-Flash Concurrency & DFly2.1 Drafter Engine (`+8.3%` S=1 Drafted, `+7.1%` S=8 Clean on the 2K benchmark prompt, `-406 MB` VRAM)
 
 Accelerates **AMD Strix Halo (`gfx1151`)** lossless `Hy4.1-flash-INT4` multi-stream decode/verify and **DFly2.1** speculative drafting while preserving **100% 0-ULP bit-exact parity** against `v0.38.2` (`plain == drafted`, `S=1 == S=2`, `S=4 == S=8`) and **0 B register spills** across all Hy4.1-flash and DFly2.1 kernels. On 2K/128–96 concurrency benchmarks (`S=1/2/4/8`), drafted throughput improves **`+8.3%` at `S=1`** (`39.23 → 42.49 tok/s`), **`+6.3%` steady / `+5.6%` clean at `S=2`** (`51.34 → 54.55` / `51.54 → 54.45 tok/s`), **`+4.3%` steady / `+2.8%` clean at `S=4`** (`54.61 → 56.98` / `52.27 → 53.73 tok/s`), and **`+7.1%` clean at `S=8`** (`57.91 → 62.05 tok/s`, steady `64.04 → 64.95 tok/s`), with plain multi-stream decode up **`+2.9%` at `S=8`** (`55.86 → 57.46 tok/s`), DFly2.1 latency cut **`-28%` at `S=4`** (`16.51 → 11.92 ms`) and **`-37%` at `S=8`** (`~25.8 → 16.2 ms`), and **`-406 MB` VRAM** saved on the drafter.
 
+The drafted gains above are that benchmark prompt's. On varied prompts drafted throughput is about `+0.5%` at `S=1`, `+1` to `+2%` at `S=4` and flat at `S=8`, with identical answers.
+
 ### DFly2.1 Drafter Acceleration (`src/hy4/{hy4_draft_impl.h,hip_hy4_draft_make.c,hip_hy4_draft.c}`, `src/mem/hip_upload.c`, `kernels/{attn_core_mla.h,attn_core.hip,hy4.hip,mm.hip,mv.h,mv.hip,q4x_dflash.hip}`)
 
-- **`Q4_0` 5-layer DFly2.1 + `logit_correction` (`-406 MB` VRAM, higher acceptance):**
-  - Quantized DFly2.1's 5 decoder layers (`-371 MB`) and `logit_correction` (`corr_*`, `corr_down`, `lc_out`, `-35 MB`) to `Q4_0` (via chunked `gpu_head_quant_up` and `gpu_q4_up`) while keeping `eh_proj` and absorbed `k_b`/`v_b` in `Q8_0`, halving drafter weight traffic while maintaining/improving acceptance across all stream counts (`S=1`: `70.3% → 73.0%`, `S=2`: `80.3% → 84.8%`, `S=4`: `69.4% → 70.4%`, `S=8`: `68.5% → 70.7%`).
+- **`Q4_0` 5-layer DFly2.1 + `logit_correction` (`-406 MB` VRAM):**
+  - Quantized DFly2.1's 5 decoder layers (`-371 MB`) and `logit_correction` (`corr_*`, `corr_down`, `lc_out`, `-35 MB`) to `Q4_0` (via chunked `gpu_head_quant_up` and `gpu_q4_up`) while keeping `eh_proj` and absorbed `k_b`/`v_b` in `Q8_0`, halving drafter weight traffic. Acceptance depends on the text: higher on the 2K benchmark prompt (`S=1`: `70.3% → 73.0%`, `S=2`: `80.3% → 84.8%`, `S=4`: `69.4% → 70.4%`, `S=8`: `68.5% → 70.7%`), 1.5 to 3 points lower on varied prompts (`S=1`: `49.2% → 47.7%` over 23 prompts, `S=4`: `65.7% → 64.0%` over 20, `S=8`: `73.1% → 70.3%` over 16).
   - Added `Q4_0` support to fused Markov logit-correction argmax (`q4x_df_markov_*`) and removed `lg` LDS staging + 24 tile barriers/step when `MAX_T == 1`.
   - Added HIP `BN=64` `gemm_kernel<Q4_0, S, 2, 1, 2, 4, true>` (`PipeB=true`, `0` spills, 0-ULP exact) for multi-stream `N=33..64` (`rows >= 3072`), eliminating `launch_gemm`'s `BN=256` dead column waves at `S=8` (`-0.87 ms` / `-7.7%` on DFly2.1 5 layers).
 - **`W_z` / `W_e` split `logit_correction` & zero-sync GPU early-stop:**
