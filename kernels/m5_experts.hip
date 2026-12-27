@@ -225,7 +225,7 @@ extern "C" bool m5_experts_up_slab(const M5Experts* e, float clamp_scale, const 
                                    : go(nt, std::integral_constant<quant::Type, kMXFP8>{});
     });
     if (!ok || !many(e)) return ok;
-    q8::up_crelu2_multi_16_kernel<TE, 8, 12><<<dim3(x.a_row, many_entries(e)), q8::kWave * kUpWaves, 0, st>>>(
+    q8::up_crelu2_multi_16_kernel<TE, 8, 12><<<dim3(x.a_row, many_entries(e)), q8::kWave * q8::kMultiFusedWaves<8, TE>, 0, st>>>(
         x.w, x.cnt, x.xrow, x.xin, x.rows, x.cols, x.q, x.d, clamp_scale, inv, scale, hq, hqd, kFew, (int32_t) e->max_cnt);
     return launches::ok();
   });

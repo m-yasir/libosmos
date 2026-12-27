@@ -65,14 +65,14 @@ constexpr Wide kWideOpt_28 = {3, 28}, kWideOpt_32 = {3, 32};
 constexpr Wide kWideBf_16 = {4, 16}, kWideBf_28 = {2, 28}, kWideBf_32 = {2, 32};
 constexpr Wide kWideBfPrompt = {4, 32};
 constexpr uint32_t kBfPromptTokens = 64;
-#endif
-// F32's own; and at most kNarrow.r rows (the mixers' inject, the shared expert's gate) mv.h's narrow tile, a wave all
-// the rows of its own tokens. a tile's sums are its rows' and tokens' own: any of them the same bits
-constexpr Wide kWideF32 = {3, 12}, kNarrow = {4, 1};
 // a prompt's tokens (RDNA3): more rows a wave, so x (read whole for each block's rows) read fewer times - BF16 (Engram's
 // projection, 15360 x 1536) +22%, F32 (the routers, 512 x 3072, 256 x 4096) +14-20%; below the counts no gain
 constexpr Wide kWideF32Prompt = {4, 16};
 constexpr uint32_t kF32PromptTokens = 256;
+#endif
+// F32's own; and at most kNarrow.r rows (the mixers' inject, the shared expert's gate) mv.h's narrow tile, a wave all
+// the rows of its own tokens. a tile's sums are its rows' and tokens' own: any of them the same bits
+constexpr Wide kWideF32 = {3, 12}, kNarrow = {4, 1};
 constexpr bool use_wide16(uint32_t n_tok) { return (n_tok + 15) / 16 < (n_tok + 11) / 12; }
 constexpr int pick_wide_opt(uint32_t n_tok) {
   if (n_tok <= 12) return 12;
@@ -384,10 +384,10 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
     } else if constexpr (NT == 3 || NT == 4) {
       if (rows > cols && cols >= kWideCols) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT >= 5 && NT <= 7) {
-      if (cols >= kMidCols) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
+      if (cols >= 1024u) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
       return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT == 8) {
-      if (cols >= kWideCols) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
+      if (cols >= 1024u) return call_wide<T, 3, NT>(w, rows, cols, x, xs, NT, out, s);
       return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
     }
   }
@@ -408,12 +408,21 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
       if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, 1, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
     }
     if constexpr (T == quant::kF32) {
-      if constexpr (osmos_cuda)
-        if (n_tok >= 16u) return call_wide<T, 3, 16>(w, rows, cols, x, xs, n_tok, out, s);
-      if constexpr (!osmos_cuda)
-        if (n_tok >= kF32PromptTokens)
-          return call_wide<T, kWideF32Prompt.r, kWideF32Prompt.nw>(w, rows, cols, x, xs, n_tok, out, s);
+#if !defined(__CUDACC__)
+      if (n_tok >= kF32PromptTokens)
+        return call_wide<T, kWideF32Prompt.r, kWideF32Prompt.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      switch (pick_wide_hip32(n_tok)) {
+        case 32: return call_wide<T, 2, 32>(w, rows, cols, x, xs, n_tok, out, s);
+        case 28: return call_wide<T, 2, 28>(w, rows, cols, x, xs, n_tok, out, s);
+        case 24: return call_wide<T, 2, 24>(w, rows, cols, x, xs, n_tok, out, s);
+        case 20: return call_wide<T, 2, 20>(w, rows, cols, x, xs, n_tok, out, s);
+        case 16: return call_wide<T, 3, 16>(w, rows, cols, x, xs, n_tok, out, s);
+        default: return call_wide<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      }
+#else
+      if (n_tok >= 16u) return call_wide<T, 3, 16>(w, rows, cols, x, xs, n_tok, out, s);
       return call_wide<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
+#endif
     }
 #if defined(__CUDACC__)
     if constexpr (T == quant::kBF16) {
@@ -424,6 +433,8 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
     if constexpr (T == quant::kBF16) {
       if (n_tok <= 12u) return call_wide<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok <= 16u) return call_wide<T, kWideBf_16.r, kWideBf_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      if (n_tok <= 20u) return call_wide<T, kWideBf_20.r, kWideBf_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      if (n_tok <= 24u) return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok <= 28u) return call_wide<T, kWideBf_28.r, kWideBf_28.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok <= 32u) return call_wide<T, kWideBf_32.r, kWideBf_32.nw>(w, rows, cols, x, xs, n_tok, out, s);
       if (n_tok >= kBfPromptTokens)
@@ -439,7 +450,7 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
         case 24: return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
         case 20:
           if constexpr (T == quant::kFP8_128)
-            return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
+            return call_wide<T, kWideBf_20.r, kWideBf_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
           else
             return call_wide<T, kWideQ8_20.r, kWideQ8_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
         case 16:
@@ -719,51 +730,56 @@ extern "C" bool mv_joint(uint32_t type, const void* w, uint32_t cols, const floa
 
 namespace {
 
-template <quant::Type T, int NT>
+template <quant::Type T, int NT, bool AddBias = false>
 bool swiglu_nt(const void* wg, const void* wu, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, float* y,
-               uint32_t ys, hipStream_t s) {
+               uint32_t ys, hipStream_t s, const float* zg = nullptr, const float* zu = nullptr, uint32_t zs = 0u,
+               const uint32_t* live_mask = nullptr) {
   if constexpr (T == quant::kQ8_0) {
-    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 4>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else if constexpr (NT <= 4) return mv::gate_up_swiglu_launch<T, NT, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else return mv::gate_up_swiglu_launch<T, NT, 1>(wg, wu, rows, cols, x, xs, y, ys, s);
+    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 4, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    else if constexpr (NT <= 4) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    else return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
   } else if constexpr (T == quant::kQ4_0) {
-    if constexpr (NT <= 2) return mv::gate_up_swiglu_launch<T, NT, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else if constexpr (NT <= 6) return mv::gate_up_swiglu_launch<T, NT, 1>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else return mv::wide_gate_up_swiglu_launch<T, 2, NT>(wg, wu, rows, cols, x, xs, NT, y, ys, s);
+    if constexpr (NT <= 2) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    else if constexpr (NT <= 6) return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    else return mv::wide_gate_up_swiglu_launch<T, 2, NT, AddBias>(wg, wu, rows, cols, x, xs, NT, y, ys, s, zg, zu, zs, live_mask);
   } else if constexpr (T == quant::kBF16) {
-    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 4>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else if constexpr (NT <= 4) return mv::gate_up_swiglu_launch<T, NT, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else return mv::gate_up_swiglu_launch<T, NT, 1>(wg, wu, rows, cols, x, xs, y, ys, s);
+    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 4, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    else if constexpr (NT <= 4) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    else return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
   } else {
-    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else return mv::gate_up_swiglu_launch<T, NT, 1>(wg, wu, rows, cols, x, xs, y, ys, s);
+    if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    else return mv::gate_up_swiglu_launch<T, NT, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
   }
 }
 
-template <quant::Type T>
+template <quant::Type T, bool AddBias = false>
 bool swiglu_by_tokens(const void* wg, const void* wu, uint32_t rows, uint32_t cols, const float* x, uint32_t xs,
-                      uint32_t n_tok, float* y, uint32_t ys, hipStream_t s) {
+                      uint32_t n_tok, float* y, uint32_t ys, hipStream_t s, const float* zg = nullptr,
+                      const float* zu = nullptr, uint32_t zs = 0u, const uint32_t* live_mask = nullptr) {
   if (!wg || !wu || !x || !y || !rows || !cols || !n_tok || (uintptr_t) x % 16) return false;
   if (n_tok > 1 && ys < rows) return false;
+  if constexpr (AddBias) {
+    if (!zg || !zu || (n_tok > 1 && zs < rows)) return false;
+  }
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;
   if (n_tok > MV_MAX_TOKENS) {
     if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
-      if (n_tok <= 12) return mv::wide_gate_up_swiglu_launch<T, 2, 12>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
-      return mv::wide_gate_up_swiglu_launch<T, 2, 16>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
+      if (n_tok <= 12) return mv::wide_gate_up_swiglu_launch<T, 2, 12, AddBias>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs, live_mask);
+      return mv::wide_gate_up_swiglu_launch<T, 2, 16, AddBias>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs, live_mask);
     }
-    if (use_wide16(n_tok)) return mv::wide_gate_up_swiglu_launch<T, 1, 16>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
-    return mv::wide_gate_up_swiglu_launch<T, 1, 12>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
+    if (use_wide16(n_tok)) return mv::wide_gate_up_swiglu_launch<T, 1, 16, AddBias>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs, live_mask);
+    return mv::wide_gate_up_swiglu_launch<T, 1, 12, AddBias>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs, live_mask);
   }
   switch (n_tok) {
-    case 1: return swiglu_nt<T, 1>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 2: return swiglu_nt<T, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 3: return swiglu_nt<T, 3>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 4: return swiglu_nt<T, 4>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 5: return swiglu_nt<T, 5>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 6: return swiglu_nt<T, 6>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 7: return swiglu_nt<T, 7>(wg, wu, rows, cols, x, xs, y, ys, s);
-    case 8: return swiglu_nt<T, 8>(wg, wu, rows, cols, x, xs, y, ys, s);
+    case 1: return swiglu_nt<T, 1, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    case 2: return swiglu_nt<T, 2, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    case 3: return swiglu_nt<T, 3, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    case 4: return swiglu_nt<T, 4, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    case 5: return swiglu_nt<T, 5, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    case 6: return swiglu_nt<T, 6, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    case 7: return swiglu_nt<T, 7, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
+    case 8: return swiglu_nt<T, 8, AddBias>(wg, wu, rows, cols, x, xs, y, ys, s, zg, zu, zs, live_mask);
     default: return false;
   }
 }
@@ -793,6 +809,19 @@ extern "C" bool mv_gate_up_swiglu(uint32_t type, const void* wg, const void* wu,
 #define CASE(T) case quant::T: return swiglu_by_tokens<quant::T>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
     MV_JOINT_TYPES(CASE)
 #undef CASE
+    default: return false;
+  }
+}
+
+extern "C" bool mv_gate_up_add_swiglu(uint32_t type, const void* wg, const void* wu, uint32_t rows, uint32_t cols,
+                                      const float* x, uint32_t xs, uint32_t n_tok, const float* zg, const float* zu,
+                                      uint32_t zs, float* y, uint32_t ys, const uint32_t* live_mask, void* stream) {
+  if (!wg || !wu || !x || !zg || !zu || !y || !rows || !cols || !n_tok) return false;
+  const hipStream_t s = (hipStream_t) stream;
+  switch (type) {
+    case quant::kQ4_0: return swiglu_by_tokens<quant::kQ4_0, true>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs, live_mask);
+    case quant::kQ8_0: return swiglu_by_tokens<quant::kQ8_0, true>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs, live_mask);
+    case quant::kBF16: return swiglu_by_tokens<quant::kBF16, true>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s, zg, zu, zs, live_mask);
     default: return false;
   }
 }

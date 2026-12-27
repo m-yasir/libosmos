@@ -402,11 +402,13 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
     const uint8_t* __restrict__ w, const float* __restrict__ x, const uint8_t* __restrict__ w1,
     const int32_t* __restrict__ prev, float* __restrict__ mrow_out, const float* __restrict__ logits,
     uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok, float* __restrict__ pv,
-    int* __restrict__ pi) {
+    int* __restrict__ pi, const uint32_t* __restrict__ live_mask) {
+  const uint32_t mask = live_mask ? *live_mask : ~0u;
+  if (live_mask && !mask) return;
   constexpr int kRowsStep = kMarkovThreads / WAVE_W;
   constexpr int kUnroll = kMarkovTile / kRowsStep;
   __shared__ float xs[MAX_T][Q4X_DF_MARKOV_MAX_COLS];
-  __shared__ float lg[MAX_T][kMarkovTile];
+  __shared__ float lg[MAX_T == 1 ? 1 : MAX_T][MAX_T == 1 ? 1 : kMarkovTile];
   __shared__ float sv[kRowsStep];
   __shared__ int si[kRowsStep];
   const uint32_t tid = threadIdx.x;
@@ -445,6 +447,8 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
 #pragma unroll
       for (int j = 0; j < quant::kChunk; j++) x0[j] = xs[0][ll * quant::kChunk + j];
     }
+  } else {
+    __syncthreads();
   }
   const uint32_t per = (rows + kMarkovSplit - 1) / kMarkovSplit;
   const uint32_t lo = blockIdx.x * per, hi = lo + per < rows ? lo + per : rows;
@@ -454,15 +458,14 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
   for (int t = 0; t < MAX_T; t++) bv[t] = -INFINITY, bi[t] = kMarkovNone;
   for (uint32_t r0 = lo; r0 < hi; r0 += kMarkovTile) {
     const uint32_t nr = hi - r0 < kMarkovTile ? hi - r0 : kMarkovTile;
-    if constexpr (MAX_T == 1) {
-      if (tid < nr) lg[0][tid] = logits[r0 + tid];
-    } else {
+    if constexpr (MAX_T > 1) {
       for (uint32_t i = tid; i < nt * kMarkovTile; i += kMarkovThreads) {
         const uint32_t t = i / kMarkovTile, off = i % kMarkovTile;
-        if (off < nr) lg[t][off] = logits[(uint64_t) t * logits_stride + r0 + off];
+        if (off < nr && (!live_mask || (mask & (1u << t))))
+          lg[t][off] = logits[(uint64_t) t * logits_stride + r0 + off];
       }
+      __syncthreads();
     }
-    __syncthreads();
     for (uint32_t u = 0; u < (uint32_t) kUnroll; u++) {
       if (u * kRowsStep >= nr) break;  // uniform across entire block: zero divergent wave shuffle
       const uint32_t off = u * kRowsStep + hw;
@@ -476,6 +479,9 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
         quant::decode<T>(b, k, vv);
       }
       for (uint32_t t = 0; t < nt; t++) {
+        if constexpr (MAX_T > 1) {
+          if (live_mask && !(mask & (1u << t))) continue;
+        }
         float s = 0.0f;
         if (active && ll < chunks) {
           const float* xp = (MAX_T == 1) ? x0 : (xs[t] + ll * quant::kChunk);
@@ -499,7 +505,8 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
         s += __shfl_xor(s, 2, 32);
         s += __shfl_xor(s, 1, 32);
         if (active && ll == 0) {
-          const float c = lg[t][off] + s;
+          const float base_l = MAX_T == 1 ? logits[r] : lg[t][off];
+          const float c = base_l + s;
           if (c != c)
             bv[t] = INFINITY, bi[t] = -1;
           else if (bi[t] != -1 && (bi[t] == kMarkovNone || c > bv[t]))
@@ -507,9 +514,12 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
         }
       }
     }
-    __syncthreads();
+    if constexpr (MAX_T > 1) __syncthreads();
   }
   for (uint32_t t = 0; t < nt; t++) {
+    if constexpr (MAX_T > 1) {
+      if (live_mask && !(mask & (1u << t))) continue;
+    }
     if (ll == 0) sv[hw] = bv[t], si[hw] = bi[t];
     __syncthreads();
     if (tid < 32) {  // full wave 0 active: zero divergent shuffle under CUDA/ROCm
@@ -529,7 +539,12 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
 template <bool FiniteOnly = false>
 __global__ __launch_bounds__(kMarkovMerge) void markov_merge_kernel(const float* __restrict__ pv,
                                                                     const int* __restrict__ pi,
-                                                                    int32_t* __restrict__ out) {
+                                                                    int32_t* __restrict__ out,
+                                                                    const uint32_t* __restrict__ live_mask) {
+  if (live_mask && !(*live_mask & (1u << blockIdx.x))) {
+    if (!threadIdx.x) out[blockIdx.x] = 0;
+    return;
+  }
   __shared__ float lds[kMarkovMerge];
   __shared__ int ldi[kMarkovMerge];
   const uint32_t tid = threadIdx.x;
@@ -542,39 +557,40 @@ __global__ __launch_bounds__(kMarkovMerge) void markov_merge_kernel(const float*
 template <quant::Type T, int WAVE_W, int MAX_T, bool FUSE_EMBED, bool FINITE_ONLY = false>
 bool launch_markov_t(const void* w, const float* x, const void* w1, const int32_t* prev, float* mrow_out,
                      const float* logits, uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
-                     int32_t* out, void* scratch, hipStream_t s) {
+                     int32_t* out, void* scratch, const uint32_t* live_mask, hipStream_t s) {
   float* pv = (float*) scratch;
   int* pi = (int*) (pv + (uint64_t) n_tok * kMarkovSplit);
   markov_part_kernel<T, WAVE_W, MAX_T, FUSE_EMBED><<<kMarkovSplit, kMarkovThreads, 0, s>>>(
-      (const uint8_t*) w, x, (const uint8_t*) w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok, pv, pi);
+      (const uint8_t*) w, x, (const uint8_t*) w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok, pv, pi,
+      live_mask);
   if (!ok()) return false;
-  markov_merge_kernel<FINITE_ONLY><<<n_tok, kMarkovMerge, 0, s>>>(pv, pi, out);
+  markov_merge_kernel<FINITE_ONLY><<<n_tok, kMarkovMerge, 0, s>>>(pv, pi, out, live_mask);
   return ok();
 }
 
 template <quant::Type T, int WAVE_W, bool FUSE_EMBED, bool FINITE_ONLY = false>
 bool launch_markov_w(const void* w, const float* x, const void* w1, const int32_t* prev, float* mrow_out,
                      const float* logits, uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
-                     int32_t* out, void* scratch, hipStream_t s) {
+                     int32_t* out, void* scratch, const uint32_t* live_mask, hipStream_t s) {
   if (n_tok == 1)
     return launch_markov_t<T, WAVE_W, 1, FUSE_EMBED, FINITE_ONLY>(w, x, w1, prev, mrow_out, logits, logits_stride, rows,
-                                                                  cols, n_tok, out, scratch, s);
+                                                                  cols, n_tok, out, scratch, live_mask, s);
   if (n_tok <= 4)
     return launch_markov_t<T, WAVE_W, 4, FUSE_EMBED, FINITE_ONLY>(w, x, w1, prev, mrow_out, logits, logits_stride, rows,
-                                                                  cols, n_tok, out, scratch, s);
+                                                                  cols, n_tok, out, scratch, live_mask, s);
   return launch_markov_t<T, WAVE_W, Q4X_DF_MARKOV_MAX_TOK, FUSE_EMBED, FINITE_ONLY>(
-      w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok, out, scratch, s);
+      w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok, out, scratch, live_mask, s);
 }
 
 template <quant::Type T, bool FUSE_EMBED, bool FINITE_ONLY = false>
 bool launch_markov(const void* w, const float* x, const void* w1, const int32_t* prev, float* mrow_out,
                    const float* logits, uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
-                   int32_t* out, void* scratch, hipStream_t s) {
+                   int32_t* out, void* scratch, hipStream_t s, const uint32_t* live_mask = nullptr) {
   if (cols <= 128)
     return launch_markov_w<T, 16, FUSE_EMBED, FINITE_ONLY>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols,
-                                                           n_tok, out, scratch, s);
+                                                           n_tok, out, scratch, live_mask, s);
   return launch_markov_w<T, 32, FUSE_EMBED, FINITE_ONLY>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols,
-                                                         n_tok, out, scratch, s);
+                                                         n_tok, out, scratch, live_mask, s);
 }
 
 // fused DSpark confidence dots (c1 + c2): 1 wave (32 lanes) per row, exact mv::rows_of fmaf + shfl_xor order (0-ULP)
@@ -1092,8 +1108,8 @@ extern "C" uint64_t q4x_df_markov_scratch(uint32_t n_tok) {
 }
 
 extern "C" bool q4x_df_markov_takes(uint32_t type, uint32_t cols, uint32_t n_tok) {
-  return (type == QTYPE_Q8_0 || type == QTYPE_BF16) && cols && cols <= Q4X_DF_MARKOV_MAX_COLS && cols % 32 == 0 &&
-         n_tok && n_tok <= Q4X_DF_MARKOV_MAX_TOK;
+  return (type == QTYPE_Q4_0 || type == QTYPE_Q8_0 || type == QTYPE_BF16) && cols && cols <= Q4X_DF_MARKOV_MAX_COLS &&
+         cols % 32 == 0 && n_tok && n_tok <= Q4X_DF_MARKOV_MAX_TOK;
 }
 
 extern "C" bool q4x_df_markov_pick(uint32_t type, const void* w, const float* x, const float* logits,
@@ -1102,6 +1118,9 @@ extern "C" bool q4x_df_markov_pick(uint32_t type, const void* w, const float* x,
   if (!q4x_df_markov_takes(type, cols, n_tok) || !w || !x || !logits || !out || !scratch || !rows ||
       rows >= (uint32_t) kMarkovNone || logits_stride < rows)
     return false;
+  if (type == QTYPE_Q4_0)
+    return launch_markov<quant::kQ4_0, false>(w, x, nullptr, nullptr, nullptr, logits, logits_stride, rows, cols, n_tok,
+                                              out, scratch, st(stream));
   if (type == QTYPE_Q8_0)
     return launch_markov<quant::kQ8_0, false>(w, x, nullptr, nullptr, nullptr, logits, logits_stride, rows, cols, n_tok,
                                               out, scratch, st(stream));
@@ -1109,17 +1128,27 @@ extern "C" bool q4x_df_markov_pick(uint32_t type, const void* w, const float* x,
                                             out, scratch, st(stream));
 }
 
-extern "C" bool q4x_df_markov_pick_finite(uint32_t type, const void* w, const float* x, const float* logits,
-                                          uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
-                                          int32_t* out, void* scratch, void* stream) {
+extern "C" bool q4x_df_markov_pick_finite_masked(uint32_t type, const void* w, const float* x, const float* logits,
+                                                 uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
+                                                 int32_t* out, void* scratch, const uint32_t* live_mask, void* stream) {
   if (!q4x_df_markov_takes(type, cols, n_tok) || !w || !x || !logits || !out || !scratch || !rows ||
       rows >= (uint32_t) kMarkovNone || logits_stride < rows)
     return false;
+  if (type == QTYPE_Q4_0)
+    return launch_markov<quant::kQ4_0, false, true>(w, x, nullptr, nullptr, nullptr, logits, logits_stride, rows, cols,
+                                                    n_tok, out, scratch, st(stream), live_mask);
   if (type == QTYPE_Q8_0)
     return launch_markov<quant::kQ8_0, false, true>(w, x, nullptr, nullptr, nullptr, logits, logits_stride, rows, cols,
-                                                    n_tok, out, scratch, st(stream));
+                                                    n_tok, out, scratch, st(stream), live_mask);
   return launch_markov<quant::kBF16, false, true>(w, x, nullptr, nullptr, nullptr, logits, logits_stride, rows, cols,
-                                                  n_tok, out, scratch, st(stream));
+                                                  n_tok, out, scratch, st(stream), live_mask);
+}
+
+extern "C" bool q4x_df_markov_pick_finite(uint32_t type, const void* w, const float* x, const float* logits,
+                                          uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
+                                          int32_t* out, void* scratch, void* stream) {
+  return q4x_df_markov_pick_finite_masked(type, w, x, logits, logits_stride, rows, cols, n_tok, out, scratch, nullptr,
+                                          stream);
 }
 
 extern "C" bool q4x_df_markov_pick_embed(uint32_t w2_type, const void* w2, uint32_t w1_type, const void* w1,
@@ -1129,6 +1158,9 @@ extern "C" bool q4x_df_markov_pick_embed(uint32_t w2_type, const void* w2, uint3
   if (w1_type != w2_type || !q4x_df_markov_takes(w2_type, cols, n_tok) || !w2 || !w1 || !prev || !logits || !out ||
       !scratch || !rows || rows >= (uint32_t) kMarkovNone || logits_stride < rows)
     return false;
+  if (w2_type == QTYPE_Q4_0)
+    return launch_markov<quant::kQ4_0, true>(w2, nullptr, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok,
+                                             out, scratch, st(stream));
   if (w2_type == QTYPE_Q8_0)
     return launch_markov<quant::kQ8_0, true>(w2, nullptr, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok,
                                              out, scratch, st(stream));

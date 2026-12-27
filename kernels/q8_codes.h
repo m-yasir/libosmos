@@ -284,28 +284,31 @@ template <> __device__ inline void codes<quant::kQ4_0>(const uint8_t* b, int, Co
 __device__ inline int q4_s8(uint32_t u) {
   return (int) (((u & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
 }
-template <> __device__ inline void codes<quant::kQ4_128>(const uint8_t* b, int j, Codes& c) {
-#if !defined(__CUDACC__)
+struct RawQ4_128 {
+  float d;
   uint4 q;
-  __builtin_memcpy(&q, b + 4 + 16 * j, sizeof q);
-  c.w[0] = q4_s8(q.x), c.w[4] = q4_s8(q.x >> 4);
-  c.w[1] = q4_s8(q.y), c.w[5] = q4_s8(q.y >> 4);
-  c.w[2] = q4_s8(q.z), c.w[6] = q4_s8(q.z >> 4);
-  c.w[3] = q4_s8(q.w), c.w[7] = q4_s8(q.w >> 4);
+};
+__device__ inline RawQ4_128 load_raw_q4_128(const uint8_t* b, int j) {
+  RawQ4_128 r;
+#if !defined(__CUDACC__)
+  __builtin_memcpy(&r.q, b + 4 + 16 * j, sizeof r.q);
+  r.d = __uint_as_float(*(const uint32_t*) b);
 #else
   const uint32_t* qp = (const uint32_t*) (b + 4 + 16 * j);
-#pragma unroll
-  for (int t = 0; t < 4; t++) {
-    const uint32_t w = __ldg(qp + t);
-    c.w[t] = q4_s8(w), c.w[4 + t] = q4_s8(w >> 4);
-  }
+  r.q = make_uint4(__ldg(qp), __ldg(qp + 1), __ldg(qp + 2), __ldg(qp + 3));
+  r.d = __uint_as_float(__ldg((const uint32_t*) b));
 #endif
-#if defined(__CUDACC__)
-  const float d = __uint_as_float(__ldg((const uint32_t*) b));
-#else
-  const float d = __uint_as_float(*(const uint32_t*) b);
-#endif
-  plain(c, d, d, 0);
+  return r;
+}
+__device__ inline void decode_raw_q4_128(const RawQ4_128& r, Codes& c) {
+  c.w[0] = q4_s8(r.q.x), c.w[4] = q4_s8(r.q.x >> 4);
+  c.w[1] = q4_s8(r.q.y), c.w[5] = q4_s8(r.q.y >> 4);
+  c.w[2] = q4_s8(r.q.z), c.w[6] = q4_s8(r.q.z >> 4);
+  c.w[3] = q4_s8(r.q.w), c.w[7] = q4_s8(r.q.w >> 4);
+  plain(c, r.d, r.d, 0);
+}
+template <> __device__ inline void codes<quant::kQ4_128>(const uint8_t* b, int j, Codes& c) {
+  decode_raw_q4_128(load_raw_q4_128(b, j), c);
 }
 // IQ4_NL: d kvalues[code], Q4_0's layout - the table's int8 values the codes
 template <> __device__ inline void codes<quant::kIQ4_NL>(const uint8_t* b, int, Codes& c) {

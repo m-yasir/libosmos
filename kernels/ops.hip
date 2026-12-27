@@ -501,12 +501,12 @@ __global__ void gather_sum_kernel(float* y, const float* src, const int32_t* idx
 }
 
 // float4 vectorized gather_sum_kernel: exact per-component summation order (100% bit-exact), 4x fewer load instructions
-template <bool Asc>
+template <bool Asc, uint32_t FixedM = 0u>
 __global__ void gather_sum4_kernel(float4* __restrict__ y, const float4* __restrict__ src, const int32_t* __restrict__ idx,
                                    uint32_t m, uint32_t n, uint32_t dim4, const float4* __restrict__ add) {
   __shared__ int32_t ord[OPS_MAX_TOPK];
   const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
-  const bool cache_idx = Asc || m <= OPS_MAX_TOPK;
+  const bool cache_idx = Asc || FixedM > 0u || m <= OPS_MAX_TOPK;
   for (uint32_t t = blockIdx.y; t < n; t += gridDim.y) {
     if constexpr (Asc) {
       if (threadIdx.x == 0) {
@@ -519,12 +519,23 @@ __global__ void gather_sum4_kernel(float4* __restrict__ y, const float4* __restr
       }
       __syncthreads();
     } else if (cache_idx) {
-      if (threadIdx.x < m) ord[threadIdx.x] = idx[(uint64_t) t * m + threadIdx.x];
+      const uint32_t mc = FixedM ? FixedM : m;
+      if (threadIdx.x < mc) ord[threadIdx.x] = idx[(uint64_t) t * mc + threadIdx.x];
       __syncthreads();
     }
     if (d < dim4) {
       float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      if (cache_idx) {
+      if constexpr (FixedM == 16u) {
+        float4 v[8];
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; j++) v[j] = src[(uint64_t) ord[j] * dim4 + d];
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; j++) s.x += v[j].x, s.y += v[j].y, s.z += v[j].z, s.w += v[j].w;
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; j++) v[j] = src[(uint64_t) ord[8u + j] * dim4 + d];
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; j++) s.x += v[j].x, s.y += v[j].y, s.z += v[j].z, s.w += v[j].w;
+      } else if (cache_idx) {
         for (uint32_t j = 0; j < m; j++) {
           const float4 v = src[(uint64_t) ord[j] * dim4 + d];
           s.x += v.x, s.y += v.y, s.z += v.z, s.w += v.w;
@@ -1358,9 +1369,15 @@ extern "C" bool ops_gather_sum(float* y, const float* src, const int32_t* idx, u
   if (!y || !src || !idx || !m || !n || !dim) return false;
   if (dim % 4 == 0 && (uintptr_t) y % 16 == 0 && (uintptr_t) src % 16 == 0) {
     const uint32_t d4 = dim / 4;
-    const uint32_t bs = (!osmos_cuda && n <= 16u && d4 >= 64u) ? 64u : gather_block(d4);
-    gather_sum4_kernel<false><<<dim3((d4 + bs - 1u) / bs, launches::grid_y(n)), bs, 0, st(stream)>>>(
-        (float4*) y, (const float4*) src, idx, m, n, d4, nullptr);
+    const uint32_t bs = (!osmos_cuda && n <= 16u && d4 >= 64u)
+                            ? 64u
+                            : ((d4 >= 128u && (d4 % 128u == 0u) && (d4 % 256u != 0u)) ? 128u : gather_block(d4));
+    if (m == 16u)
+      gather_sum4_kernel<false, 16u><<<dim3((d4 + bs - 1u) / bs, launches::grid_y(n)), bs, 0, st(stream)>>>(
+          (float4*) y, (const float4*) src, idx, m, n, d4, nullptr);
+    else
+      gather_sum4_kernel<false><<<dim3((d4 + bs - 1u) / bs, launches::grid_y(n)), bs, 0, st(stream)>>>(
+          (float4*) y, (const float4*) src, idx, m, n, d4, nullptr);
   } else {
     const uint32_t bs = gather_block(dim);
     gather_sum_kernel<false><<<dim3((dim + bs - 1u) / bs, launches::grid_y(n)), bs, 0, st(stream)>>>(

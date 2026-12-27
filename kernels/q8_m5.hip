@@ -22,9 +22,9 @@ bool launch_up_crelu2_16(const void* const* w, const int32_t* cnt, const int32_t
   const uint32_t cap = exact && by_count && max_entries && max_entries < n ? max_entries : n;
   const int32_t hi = exact ? (int32_t) max_cnt : q8::kSelAllHi;
   constexpr uint32_t threads = q8::kWave * q8::kFusedWaves;
-  constexpr uint32_t threads4 = q8::kWave * q8::kMultiFusedWaves<4>;
-  constexpr uint32_t threads8 = q8::kWave * q8::kMultiFusedWaves<8>;
-  constexpr uint32_t threads16 = q8::kWave * q8::kMultiFusedWaves<16>;
+  constexpr uint32_t threads4 = q8::kWave * q8::kMultiFusedWaves<4, T>;
+  constexpr uint32_t threads8 = q8::kWave * q8::kMultiFusedWaves<8, T>;
+  constexpr uint32_t threads16 = q8::kWave * q8::kMultiFusedWaves<16, T>;
   constexpr int w4 = 16;
   constexpr int w8 = T == quant::kQ8_0 ? 16 : 12;
   constexpr int w16 = T == quant::kQ8_0 ? 12 : 8;

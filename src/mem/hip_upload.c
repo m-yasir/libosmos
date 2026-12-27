@@ -461,6 +461,32 @@ static void q8_up_rows(void *ctx, uint64_t r0, uint64_t r1)
       q8_block(u->x + r * u->cols + (uint64_t)bl * QTYPE_Q8_0_VALUES, u->q + r * rb + (uint64_t)bl * QTYPE_Q8_0_BYTES);
 }
 
+static void q4_up_rows(void *ctx, uint64_t r0, uint64_t r1)
+{
+  const Q8UpCtx *u = ctx;
+  const uint32_t nb = u->cols / QTYPE_Q4_0_VALUES;
+  const uint64_t rb = (uint64_t)nb * QTYPE_Q4_0_BYTES;
+  for (uint64_t r = r0; r < r1; r++)
+    for (uint32_t bl = 0; bl < nb; bl++)
+      q4_block(u->x + r * u->cols + (uint64_t)bl * QTYPE_Q4_0_VALUES, u->q + r * rb + (uint64_t)bl * QTYPE_Q4_0_BYTES);
+}
+
+bool gpu_q4_up(GpuBufs *b, const float *x, uint64_t rows, uint32_t cols, void **dev)
+{
+  if (!b || !x || !dev || !cols || cols % QTYPE_Q4_0_VALUES != 0 || !rows)
+    return false;
+  const uint64_t rb = (uint64_t)(cols / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
+  if (rows > SIZE_MAX / rb)
+    return false;
+  uint8_t *q = malloc(rows * rb);
+  if (q)
+    cpu_par_rows(rows, 256, q4_up_rows, &(Q8UpCtx){x, cols, q});
+  const bool ok = q && gpu_bufs_one(b, b->ledger, dev, rows * rb) &&
+                  hipMemcpy(*dev, q, rows * rb, hipMemcpyHostToDevice) == hipSuccess;
+  free(q);
+  return ok;
+}
+
 bool gpu_q8_up(GpuBufs *b, const float *x, uint64_t rows, uint32_t cols, void **dev)
 {
   if (!b || !x || !dev || !cols || cols % QTYPE_Q8_0_VALUES != 0 || !rows)
