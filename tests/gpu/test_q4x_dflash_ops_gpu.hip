@@ -757,7 +757,7 @@ static void markov_pick() {
   CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 48, 1));
   CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 128, 0));
   CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 128, Q4X_DF_MARKOV_MAX_TOK + 1));
-  std::printf("  markov_pick: Q8_0 & BF16 (cols 64/128/192/256, rows 7/16384, nt 1..8, tie/NaN/-inf) match mv+add+argmax bit for bit\n");
+  std::printf("  markov_pick: Q4_0, Q8_0 & BF16 (cols 64/128/192/256, rows 7/16384, nt 1..8, tie/NaN/-inf) match mv+add+argmax bit for bit\n");
 }
 
 static void fused_qk_and_seed() {

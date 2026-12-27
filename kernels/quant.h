@@ -715,8 +715,9 @@ template <> __device__ inline void decode<kMXFP8>(const uint8_t* b, int k, float
 #if !defined(__CUDACC__)
 // Exact branchless E4M3FN -> f16*2^-8 -> v_pk_mul_f16(*256) -> F32 * d SWAR decode on HIP:
 // every finite E4M3 code (normal, subnormal, +-0) shifted 7 into an f16 is exact value * 2^-8; NaN codes (0x7F/0xFF)
-// set bit 14 (0x7F80/0xFF80 = f16 qNaN); one packed f16 multiply by 256.0h produces exact e4m3_value(c) in f16 for
-// all 256 codes (0-ULP verified), then __half2float * d matches d * rnd::e4m3_value(c) bit-for-bit with zero branches.
+// set bit 14 and drop the sign and payload (0x7E00, the NaN e4m3_value and decode_h give); one packed f16 multiply by
+// 256.0h produces exact e4m3_value(c) in f16 for all 256 codes, then __half2float * d matches d * rnd::e4m3_value(c)
+// bit-for-bit with zero branches (test_decode_run_gpu).
 __device__ inline void fp8_128_decode_hip(uint32_t du, uint32_t q0, uint32_t q1, float* v) {
   typedef _Float16 h2v __attribute__((ext_vector_type(2)));
   const h2v s256 = {(_Float16) 256.0f, (_Float16) 256.0f};
@@ -727,9 +728,10 @@ __device__ inline void fp8_128_decode_hip(uint32_t du, uint32_t q0, uint32_t q1,
 #pragma unroll
     for (int p = 0; p < 2; p++) {
       const uint32_t u = osmos_perm(0, q, p ? 0x0C030C02u : 0x0C010C00u);
-      const uint32_t mag = u & 0x007F007Fu;
-      const uint32_t nan = (mag + 0x00010001u) & 0x00800080u;
-      const uint32_t hp = ((u << 8) & 0x80008000u) | ((mag | nan) << 7);
+      const uint32_t nan = ((u & 0x007F007Fu) + 0x00010001u) & 0x00800080u;
+      const uint32_t fix = nan * 0x183u;  // a NaN half's bits 7, 8, 14, 15: payload and sign cleared, bit 14 set
+      const uint32_t fin = (u + (u & 0x00800080u)) << 7;  // the code's 7 bits to 7 .. 13, its sign to 15
+      const uint32_t hp = (fix & 0x40004000u) | (~fix & fin);
       const h2v h2 = __builtin_bit_cast(h2v, hp) * s256;
       v[4 * w + 2 * p] = mul(d, (float) h2[0]);
       v[4 * w + 2 * p + 1] = mul(d, (float) h2[1]);

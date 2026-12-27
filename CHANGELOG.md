@@ -20,7 +20,7 @@ Accelerates **AMD Strix Halo (`gfx1151`)** lossless `Hy4.1-flash-INT4` multi-str
 ### Multi-Stream Verify & Decode Kernel Pass (`kernels/{quant.h,mv.h,mv.hip,hy4.hip,q8_codes.h,q8.h,q8.hip,q8_m5.hip,m5_experts.hip,attn_core_mla.h,ops.hip}`)
 
 - **Branchless packed-FP16 SWAR `FP8_128` decode on HIP (`kernels/quant.h`, `kernels/mv.h`):**
-  - Replaced scalar E4M3FN decode in `mv` / `wide_kernel` with 100% branchless `v_pk_mul_f16` (`* 256.0h`, exact across all 256 E4M3FN codes including subnormals, ±0, and NaN), cutting 33–46 VGPRs on `wide_kernel<FP8_128>` with 0 spills and 0-ULP parity.
+  - Replaced scalar E4M3FN decode in `mv` / `wide_kernel` with 100% branchless `v_pk_mul_f16` (`* 256.0h`, exact across all 256 E4M3FN codes including subnormals, ±0, and NaN - both NaN codes the one `0x7E00` / `0x7FC00000` `decode_h` and `e4m3_value` give, held by `test_decode_run_gpu`), cutting 33–46 VGPRs on `wide_kernel<FP8_128>` with 0 spills and 0-ULP parity.
 - **Conflict-free wave-coalesced Q8 MLA loader (`kernels/attn_core_mla.h`):**
   - Added `WaveQ8` templated loader with bank-conflict-free rotated LDS stores to `mla_split_many_kernel` (`-16` to `-31` VGPRs, `0` spills), cutting target `mla attn` by **`-19%` at `S=4`** (`23.3 → 18.87 ms`) and **`-13%` at `S=8`** (`30.5 → 26.40 ms`) at exact 0-ULP parity.
 - **Multi-stream `Q4_128` MoE, `mv`, `hy4` & `ops` tuning (`kernels/{q8_codes.h,q8.h,q8.hip,mv.hip,hy4.hip,ops.hip}`):**
